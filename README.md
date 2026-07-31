@@ -4,6 +4,8 @@ An unofficial native macOS menu-bar utility that shows your remaining Codex allo
 
 UsageInsight is an independent open-source project and is not affiliated with or endorsed by OpenAI.
 
+![UsageInsight showing remaining Codex allowance and reset countdown in the macOS menu bar](assets/usageinsight-preview.png)
+
 The menu-bar title looks like this:
 
 ```text

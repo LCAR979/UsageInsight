@@ -4,6 +4,9 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let displayModeKey = "resetDisplayMode"
     private static let refreshInterval: TimeInterval = 5 * 60
+    private static let monitorEnabledKey = "resetMonitorEnabled"
+    private static let monitorAccountsKey = "resetMonitorAccounts"
+    private static let announcementCacheKey = "resetAnnouncementCache"
 
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let client = CodexAppServerClient()
@@ -16,6 +19,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var refreshTimer: Timer?
     private var displayTimer: Timer?
 
+    private var announcement: ResetAnnouncement?
+    private var announcementLevel: ResetAlertLevel = .none
+    private var monitorTimer: Timer?
+    private var isCheckingAnnouncements = false
+
     override init() {
         displayMode = ResetDisplayMode(
             rawValue: UserDefaults.standard.string(forKey: Self.displayModeKey) ?? ""
@@ -26,12 +34,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         configureStatusItem()
         scheduleTimers()
+        loadCachedAnnouncement()
+        scheduleMonitor()
         refreshUsage()
+        checkAnnouncements()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         refreshTimer?.invalidate()
         displayTimer?.invalidate()
+        monitorTimer?.invalidate()
     }
 
     private func configureStatusItem() {
@@ -68,6 +80,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             showContextMenu(relativeTo: sender)
             return
         }
+        if announcementLevel == .early {
+            showAnnouncementDetails()
+            return
+        }
         toggleDisplayMode()
     }
 
@@ -92,6 +108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let freshSnapshot = try await client.fetchUsage()
                 snapshot = freshSnapshot
                 latestError = nil
+                updateAnnouncementLevel()
             } catch {
                 latestError = error
             }
@@ -111,21 +128,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if let window = snapshot?.primaryWindow {
             let remainingPercent = UsagePresentation.remainingPercent(for: window.usedPercent)
-            setStatusTitle(
-                UsagePresentation.menuBarTitle(for: window, mode: displayMode),
-                remainingPercent: remainingPercent
-            )
+            let baseTitle = UsagePresentation.menuBarTitle(for: window, mode: displayMode)
+            let title = announcementLevel == .early ? "⚠ \(baseTitle)" : baseTitle
+            setStatusTitle(title, remainingPercent: remainingPercent, alertLevel: announcementLevel)
             let resetDescription = window.resetDate.map {
                 UsagePresentation.detailedReset($0)
             } ?? "unknown"
-            button.toolTip = "Codex usage: \(UsagePresentation.percentage(remainingPercent)) remaining. Resets \(resetDescription). Left-click to switch reset display; right-click for details."
+            switch announcementLevel {
+            case .early:
+                button.toolTip = "⚠ Early Codex reset announced — click for details. Codex usage: \(UsagePresentation.percentage(remainingPercent)) remaining. Resets \(resetDescription)."
+            case .info:
+                button.toolTip = "Codex reset announcement detected — see right-click menu. Codex usage: \(UsagePresentation.percentage(remainingPercent)) remaining. Resets \(resetDescription)."
+            case .none:
+                button.toolTip = "Codex usage: \(UsagePresentation.percentage(remainingPercent)) remaining. Resets \(resetDescription). Left-click to switch reset display; right-click for details."
+            }
         } else {
             setStatusTitle("GPT !")
             button.toolTip = latestError?.localizedDescription ?? "ChatGPT usage is unavailable."
         }
     }
 
-    private func setStatusTitle(_ title: String, remainingPercent: Double? = nil) {
+    private func setStatusTitle(_ title: String, remainingPercent: Double? = nil, alertLevel: ResetAlertLevel = .none) {
         guard let button = statusItem.button else { return }
 
         let font = NSFont.monospacedDigitSystemFont(
@@ -148,6 +171,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     .foregroundColor,
                     value: usageColor(for: remainingPercent),
                     range: range
+                )
+            }
+        }
+
+        if alertLevel == .early {
+            let markerRange = (title as NSString).range(of: "⚠")
+            if markerRange.location != NSNotFound {
+                attributedTitle.addAttribute(
+                    .foregroundColor,
+                    value: NSColor.systemOrange,
+                    range: markerRange
                 )
             }
         }
@@ -223,7 +257,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(actionItem("Open Usage Dashboard", action: #selector(openUsageDashboard)))
         menu.addItem(actionItem("Locate Codex CLI…", action: #selector(locateCodexCLI)))
 
+        if let announcement, announcementLevel != .none, let post = announcement.newestResetPost {
+            menu.addItem(.separator())
+            let header = informationalItem(announcementLevel == .early
+                ? "⚠ Early reset announced"
+                : "Reset announcement detected")
+            header.attributedTitle = NSAttributedString(
+                string: header.title,
+                attributes: [.foregroundColor: NSColor.systemOrange]
+            )
+            menu.addItem(header)
+            menu.addItem(informationalItem("By: \(post.authorName) (@\(post.handle))"))
+            if let announced = announcement.announcedResetAt {
+                menu.addItem(informationalItem("Announced reset: \(UsagePresentation.detailedReset(announced))"))
+            }
+            if let theoretical = snapshot?.primaryWindow?.resetDate {
+                menu.addItem(informationalItem("Your scheduled reset: \(UsagePresentation.detailedReset(theoretical))"))
+            }
+            menu.addItem(informationalItem("Posted: \(timeOnly(post.publishedAt)) · \(post.source)"))
+            for note in announcement.aggregatorNotes.prefix(2) {
+                menu.addItem(informationalItem(note))
+            }
+            menu.addItem(actionItem("Open Announcement", action: #selector(openAnnouncement)))
+        }
+
         menu.addItem(.separator())
+        let monitorItem = NSMenuItem(title: "Reset Monitor", action: nil, keyEquivalent: "")
+        monitorItem.submenu = buildResetMonitorMenu()
+        menu.addItem(monitorItem)
         menu.addItem(actionItem("Quit UsageInsight", action: #selector(quitApplication)))
         return menu
     }
@@ -279,6 +340,186 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             latestError = nil
             refreshUsage()
         }
+    }
+
+    // MARK: - Reset announcement monitor
+
+    private var monitorEnabled: Bool {
+        get { defaults.object(forKey: Self.monitorEnabledKey) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: Self.monitorEnabledKey) }
+    }
+
+    private var monitoredAccounts: [String] {
+        let stored = defaults.stringArray(forKey: Self.monitorAccountsKey) ?? []
+        return stored.isEmpty ? ResetAnnouncementMonitor.defaultAccounts : stored
+    }
+
+    private func scheduleMonitor() {
+        monitorTimer = Timer.scheduledTimer(
+            timeInterval: 10 * 60,
+            target: self,
+            selector: #selector(monitorTimerFired),
+            userInfo: nil,
+            repeats: true
+        )
+    }
+
+    @objc private func monitorTimerFired() {
+        checkAnnouncements()
+    }
+
+    private func checkAnnouncements() {
+        guard monitorEnabled else {
+            announcementLevel = .none
+            updateStatusItem()
+            return
+        }
+        guard !isCheckingAnnouncements else { return }
+        isCheckingAnnouncements = true
+
+        let monitor = ResetAnnouncementMonitor(accounts: monitoredAccounts)
+        Task { [weak self] in
+            let result = await monitor.fetchAnnouncements()
+            guard let self else { return }
+            announcement = result
+            updateAnnouncementLevel()
+            cacheAnnouncement()
+            updateStatusItem()
+            isCheckingAnnouncements = false
+        }
+    }
+
+    private func updateAnnouncementLevel() {
+        guard monitorEnabled else {
+            announcementLevel = .none
+            return
+        }
+        announcementLevel = ResetAnnouncementMonitor.assessLevel(
+            posts: announcement?.posts ?? [],
+            theoreticalResetAt: snapshot?.primaryWindow?.resetDate,
+            windowDurationMins: snapshot?.primaryWindow?.windowDurationMins
+        )
+    }
+
+    private func loadCachedAnnouncement() {
+        guard let data = defaults.data(forKey: Self.announcementCacheKey),
+              let cached = try? JSONDecoder().decode(ResetAnnouncement.self, from: data) else {
+            return
+        }
+        announcement = cached
+        updateAnnouncementLevel()
+    }
+
+    private func cacheAnnouncement() {
+        guard let announcement else {
+            defaults.removeObject(forKey: Self.announcementCacheKey)
+            return
+        }
+        if let data = try? JSONEncoder().encode(announcement) {
+            defaults.set(data, forKey: Self.announcementCacheKey)
+        }
+    }
+
+    @objc private func refreshAnnouncementsNow() {
+        checkAnnouncements()
+    }
+
+    @objc private func toggleMonitorEnabled() {
+        monitorEnabled.toggle()
+        if monitorEnabled {
+            checkAnnouncements()
+        } else {
+            announcementLevel = .none
+        }
+        updateStatusItem()
+    }
+
+    @objc private func editMonitoredAccounts() {
+        let alert = NSAlert()
+        alert.messageText = "Reset announcement monitor accounts"
+        alert.informativeText = "Bluesky handles to watch, comma-separated. They mirror the X accounts that announce Codex/ChatGPT usage resets (default: two mirrors of Tibo, @thsottiaux)."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 380, height: 24))
+        field.stringValue = monitoredAccounts.joined(separator: ", ")
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        let handles = field.stringValue
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        defaults.set(handles, forKey: Self.monitorAccountsKey)
+        checkAnnouncements()
+    }
+
+    @objc private func openAnnouncement() {
+        guard let url = announcement?.newestResetPost.flatMap({ URL(string: $0.url) }) else {
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+
+    private func showAnnouncementDetails() {
+        guard let announcement, let post = announcement.newestResetPost else { return }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Early Codex reset announced"
+        alert.addButton(withTitle: "Open Announcement")
+        alert.addButton(withTitle: "OK")
+
+        var info = "A reset was announced that is earlier than your scheduled reset — your usage plan may reset sooner than expected.\n\n"
+        if let announced = announcement.announcedResetAt {
+            info += "• Announced reset: \(UsagePresentation.detailedReset(announced))\n"
+        }
+        if let theoretical = snapshot?.primaryWindow?.resetDate {
+            info += "• Your scheduled reset: \(UsagePresentation.detailedReset(theoretical))\n"
+        }
+        info += "• Source: \(post.authorName) (@\(post.handle)) · \(post.source)\n"
+        info += "• Posted: \(UsagePresentation.detailedReset(post.publishedAt))\n\n"
+        info += "\"\(post.text)\""
+        for note in announcement.aggregatorNotes {
+            info += "\n\n\(note)"
+        }
+        alert.informativeText = info
+
+        NSApp.activate(ignoringOtherApps: true)
+        let response = alert.runModal()
+        if response == .alertFirstButtonReturn {
+            if let url = URL(string: post.url) {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
+    private func buildResetMonitorMenu() -> NSMenu {
+        let menu = NSMenu()
+
+        let enabledItem = NSMenuItem(title: "Monitor reset announcements", action: #selector(toggleMonitorEnabled), keyEquivalent: "")
+        enabledItem.target = self
+        enabledItem.state = monitorEnabled ? .on : .off
+        menu.addItem(enabledItem)
+
+        let refreshItem = actionItem("Refresh Announcements Now", action: #selector(refreshAnnouncementsNow))
+        refreshItem.isEnabled = !isCheckingAnnouncements
+        menu.addItem(refreshItem)
+        menu.addItem(actionItem("Edit Monitored Accounts…", action: #selector(editMonitoredAccounts)))
+
+        if let announcement {
+            menu.addItem(.separator())
+            menu.addItem(informationalItem("Updated: \(timeOnly(announcement.fetchedAt))"))
+            if announcement.sourceErrors.isEmpty {
+                menu.addItem(informationalItem("All sources healthy"))
+            } else {
+                for error in announcement.sourceErrors.prefix(2) {
+                    menu.addItem(informationalItem(error))
+                }
+            }
+        }
+        return menu
     }
 
     @objc private func quitApplication() {

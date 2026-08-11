@@ -1,10 +1,13 @@
-.PHONY: test live-check build run clean
+.PHONY: test live-check announcement-check build run clean
 
 test:
 	swift run UsageInsight --self-test
 
 live-check:
 	swift run UsageInsight --print-usage
+
+announcement-check:
+	swift run UsageInsight --check-announcements
 
 build:
 	./scripts/build-app.sh

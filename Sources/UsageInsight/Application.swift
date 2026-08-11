@@ -37,6 +37,32 @@ enum UsageInsightApplication {
             return
         }
 
+        if CommandLine.arguments.contains("--check-announcements") {
+            let monitor = ResetAnnouncementMonitor()
+            let result = await monitor.fetchAnnouncements()
+            print("Fetched \(result.posts.count) reset announcement(s) at \(UsagePresentation.detailedReset(result.fetchedAt))")
+            for post in result.posts {
+                let snippet = post.text.replacingOccurrences(of: "\n", with: " ")
+                let trimmed = snippet.count > 140 ? String(snippet.prefix(137)) + "…" : snippet
+                print("  - [\(post.source)] \(post.authorName) (@\(post.handle)) · \(UsagePresentation.detailedReset(post.publishedAt)) · signal \(post.signalStrength)")
+                print("      \(trimmed)")
+                print("      \(post.url)")
+            }
+            if !result.aggregatorNotes.isEmpty {
+                print("Aggregator notes:")
+                for note in result.aggregatorNotes {
+                    print("  - \(note)")
+                }
+            }
+            if !result.sourceErrors.isEmpty {
+                print("Source errors:")
+                for error in result.sourceErrors {
+                    print("  - \(error)")
+                }
+            }
+            return
+        }
+
         let application = NSApplication.shared
         let applicationDelegate = AppDelegate()
         application.delegate = applicationDelegate

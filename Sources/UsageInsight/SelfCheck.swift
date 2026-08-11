@@ -14,6 +14,7 @@ enum SelfCheck {
     static func run() throws {
         try checkResponseDecoding()
         try checkFormatting()
+        try checkAnnouncementLogic()
         print("All UsageInsight self-checks passed.")
     }
 
@@ -86,5 +87,105 @@ enum SelfCheck {
         try require(countdownTitle == "68% · 2d 6h", "Countdown title is incorrect")
         try require(dateTitle.hasPrefix("68% · "), "Date title is incorrect")
         try require(dateTitle != countdownTitle, "Click modes should produce different titles")
+    }
+
+    private static func checkAnnouncementLogic() throws {
+        // Keyword classification.
+        try require(
+            ResetAnnouncementMonitor.isResetRelated("Usage limits have been reset for all paid ChatGPT Work and Codex users."),
+            "Completed-reset post was not detected"
+        )
+        try require(
+            ResetAnnouncementMonitor.isResetRelated("We are giving all Codex users a usage reset on the house."),
+            "On-the-house reset post was not detected"
+        )
+        try require(
+            !ResetAnnouncementMonitor.isResetRelated("Enjoying the weekend sun at the beach."),
+            "Unrelated post was flagged as a reset"
+        )
+        try require(
+            !ResetAnnouncementMonitor.isResetRelated("New model shipped with 20% efficiency gains."),
+            "Release post was flagged as a reset"
+        )
+
+        // Date extraction from announcement text.
+        let parsed = ResetAnnouncementMonitor.dates(in: "usage resets at Aug 11 2026 5pm")
+        try require(!parsed.isEmpty, "No date parsed from announcement text")
+        if let first = parsed.first {
+            let components = Calendar.current.dateComponents([.year, .month, .day], from: first)
+            try require(
+                components.year == 2026 && components.month == 8 && components.day == 11,
+                "Parsed date components are incorrect: \(first)"
+            )
+        }
+
+        // Early-reset level assessment.
+        let now = Date()
+        let theoretical = now.addingTimeInterval(48 * 3600)
+        let post = AnnouncementPost(
+            source: "test",
+            authorName: "Tibo",
+            handle: "thsottiaux",
+            text: "usage reset on the house",
+            url: "https://x.com/thsottiaux/status/1",
+            publishedAt: now.addingTimeInterval(-3600),
+            signalStrength: 90,
+            effectiveResetAt: now.addingTimeInterval(2 * 3600)
+        )
+        try require(
+            ResetAnnouncementMonitor.assessLevel(
+                posts: [post],
+                theoreticalResetAt: theoretical,
+                windowDurationMins: 7 * 24 * 60
+            ) == .early,
+            "Early reset was not flagged"
+        )
+
+        let onSchedule = AnnouncementPost(
+            source: "test",
+            authorName: "Tibo",
+            handle: "thsottiaux",
+            text: "usage reset",
+            url: "https://x.com/thsottiaux/status/2",
+            publishedAt: now.addingTimeInterval(-3600),
+            signalStrength: 90,
+            effectiveResetAt: now.addingTimeInterval(50 * 3600)
+        )
+        try require(
+            ResetAnnouncementMonitor.assessLevel(
+                posts: [onSchedule],
+                theoreticalResetAt: theoretical,
+                windowDurationMins: 7 * 24 * 60
+            ) == .info,
+            "On-schedule announcement was flagged as early"
+        )
+
+        try require(
+            ResetAnnouncementMonitor.assessLevel(
+                posts: [],
+                theoreticalResetAt: theoretical,
+                windowDurationMins: nil
+            ) == .none,
+            "Empty announcements produced a level other than none"
+        )
+
+        let stale = AnnouncementPost(
+            source: "test",
+            authorName: "Tibo",
+            handle: "thsottiaux",
+            text: "usage reset",
+            url: "https://x.com/thsottiaux/status/3",
+            publishedAt: now.addingTimeInterval(-200 * 3600),
+            signalStrength: 90,
+            effectiveResetAt: nil
+        )
+        try require(
+            ResetAnnouncementMonitor.assessLevel(
+                posts: [stale],
+                theoreticalResetAt: theoretical,
+                windowDurationMins: 7 * 24 * 60
+            ) == .none,
+            "Stale announcement was flagged"
+        )
     }
 }

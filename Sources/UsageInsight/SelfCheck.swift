@@ -87,6 +87,31 @@ enum SelfCheck {
         try require(countdownTitle == "68% · 2d 6h", "Countdown title is incorrect")
         try require(dateTitle.hasPrefix("68% · "), "Date title is incorrect")
         try require(dateTitle != countdownTitle, "Click modes should produce different titles")
+
+        // Two-quota menu-bar title (5h window + 7d weekly window).
+        let fiveHour = RateLimitWindow(usedPercent: 11, windowDurationMins: 300, resetsAt: now.addingTimeInterval(4 * 3600).timeIntervalSince1970)
+        let weekly = RateLimitWindow(usedPercent: 2, windowDurationMins: 10_080, resetsAt: reset.timeIntervalSince1970)
+        let dualCountdown = UsagePresentation.menuBarTitle(
+            windows: [fiveHour, weekly],
+            mode: .countdown,
+            now: now,
+            locale: Locale(identifier: "en_US_POSIX"),
+            timeZone: TimeZone(secondsFromGMT: 0)!
+        )
+        let dualDate = UsagePresentation.menuBarTitle(
+            windows: [fiveHour, weekly],
+            mode: .date,
+            resetWindow: weekly,
+            now: now,
+            locale: Locale(identifier: "en_US_POSIX"),
+            timeZone: TimeZone(secondsFromGMT: 0)!
+        )
+        try require(dualCountdown == "89 | 98 · 4h", "Dual-window countdown title is incorrect: \(dualCountdown)")
+        try require(dualDate.contains("89 | 98"), "Dual-window date title missing both numbers: \(dualDate)")
+        try require(UsagePresentation.menuBarNumber(for: fiveHour) == "89", "Menu-bar number rendering is incorrect")
+        try require(dualDate.hasSuffix(UsagePresentation.absoluteReset(reset, locale: Locale(identifier: "en_US_POSIX"), timeZone: TimeZone(secondsFromGMT: 0)!)), "Dual-window reset target was not honored: \(dualDate)")
+        try require(UsagePresentation.menuBarTitle(windows: [fiveHour], mode: .countdown, now: now) != dualCountdown, "Two-window title should differ from single-window title")
+        try require(dualCountdown.contains(" | "), "Dual-window title should separate numbers with a pipe")
     }
 
     private static func checkAnnouncementLogic() throws {

@@ -18,18 +18,64 @@ struct UsagePresentation {
         timeZone: TimeZone = .current
     ) -> String {
         let prefix = remainingPercentage(for: window.usedPercent)
-        guard let resetDate = window.resetDate else {
+        guard window.resetDate != nil else {
             return prefix
         }
+        return "\(prefix) · \(resetText(for: window, mode: mode, now: now, locale: locale, timeZone: timeZone))"
+    }
 
-        let resetText: String
+    /// Menu-bar title for the (now common) two-quota situation — e.g. a 5-hour
+    /// window plus a 7-day weekly window. Renders the two remaining amounts as
+    /// plain numbers `x | Y` (per `menuBarNumber`), then the reset of the
+    /// `resetWindow` (defaults to the first window).
+    static func menuBarTitle(
+        windows: [RateLimitWindow],
+        mode: ResetDisplayMode,
+        resetWindow: RateLimitWindow? = nil,
+        now: Date = Date(),
+        locale: Locale = .current,
+        timeZone: TimeZone = .current
+    ) -> String {
+        guard windows.count > 1 else {
+            return menuBarTitle(
+                for: windows.first ?? RateLimitWindow(usedPercent: 0, windowDurationMins: nil, resetsAt: nil),
+                mode: mode,
+                now: now,
+                locale: locale,
+                timeZone: timeZone
+            )
+        }
+        let numberParts = windows.map { menuBarNumber(for: $0) }
+        let countdownPart = resetText(for: resetWindow ?? windows[0], mode: mode, now: now, locale: locale, timeZone: timeZone)
+        guard !countdownPart.isEmpty else {
+            return numberParts.joined(separator: " | ")
+        }
+        return "\(numberParts.joined(separator: " | ")) · \(countdownPart)"
+    }
+
+    /// The integer remaining amount a window renders as in the menu bar, e.g.
+    /// `89` for 11% used. Matches `menuBarTitle(windows:...)` so callers can
+    /// color the same substrings they display.
+    static func menuBarNumber(for window: RateLimitWindow) -> String {
+        "\(Int(remainingPercent(for: window.usedPercent).rounded()))"
+    }
+
+    static func resetText(
+        for window: RateLimitWindow,
+        mode: ResetDisplayMode,
+        now: Date = Date(),
+        locale: Locale = .current,
+        timeZone: TimeZone = .current
+    ) -> String {
+        guard let resetDate = window.resetDate else {
+            return ""
+        }
         switch mode {
         case .date:
-            resetText = absoluteReset(resetDate, locale: locale, timeZone: timeZone)
+            return absoluteReset(resetDate, locale: locale, timeZone: timeZone)
         case .countdown:
-            resetText = countdown(to: resetDate, now: now)
+            return countdown(to: resetDate, now: now)
         }
-        return "\(prefix) · \(resetText)"
     }
 
     static func windowLabel(minutes: Int?) -> String {

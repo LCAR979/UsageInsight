@@ -6,19 +6,19 @@ UsageInsight is an independent open-source project and is not affiliated with or
 
 ![UsageInsight showing remaining Codex allowance and reset countdown in the macOS menu bar](assets/usageinsight-preview.png)
 
-The menu-bar title looks like this:
+The menu-bar title looks like this (single quota plan):
 
 ```text
 66% · Aug 7 09:30
 ```
 
-Left-click it to switch between the absolute reset date and a live countdown:
+Since OpenAI restored separate **5-hour and weekly** quotas, a two-window plan shows the two remaining amounts as plain numbers plus the next-week reset date of the weekly window (in the same `MMM d HH:mm` date format the menu bar uses):
 
 ```text
-66% · 6d 3h
+89 | 98 · Sep 1 23:23
 ```
 
-Right-click for usage details, manual refresh, the Usage Dashboard, Codex CLI selection, and Quit.
+The left number (`89`) is the 5-hour window's remaining amount, the right number (`98`) is the weekly window's. The date shown is the **weekly window's next reset** by default (since that's what matters for planning); left-click switches between an absolute date and a live countdown, and the right-click **Menu bar reset shows** submenu can point it at the 5-hour window instead. Each number is colored by its own remaining level.
 
 ## Early-reset announcement monitor
 
@@ -75,7 +75,8 @@ For development, open `Package.swift` in Xcode or use Swift Package Manager from
 
 - Refreshes usage on launch and every five minutes; checks reset announcements on launch and every ten minutes.
 - Updates a visible countdown every 30 seconds.
-- Shows remaining capacity in green at 50% or more, orange at 20–49%, and red below 20%.
+- Shows remaining capacity per quota window in green at 50% or more, orange at 20–49%, and red below 20% (each window is colored independently).
+- With two quotas (e.g. a 5-hour window plus a 7-day weekly window) the menu bar shows **both** remaining percentages with their duration labels; the reset shown is the focused window's, chosen under **Menu bar reset shows** in the right-click menu, and left-click toggles between the reset date and countdown.
 - When an early reset is announced, the title shows an orange ⚠ marker and **left-click shows the announcement details instead of toggling the reset display** (use the right-click menu to toggle).
 - Remembers whether you prefer reset date or countdown.
 - Finds Codex from `CODEX_PATH`, your shell `PATH`, common install locations, and nvm installations.

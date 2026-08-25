@@ -19,15 +19,19 @@ enum UsageInsightApplication {
         if CommandLine.arguments.contains("--print-usage") {
             do {
                 let snapshot = try await CodexAppServerClient().fetchUsage()
-                guard let window = snapshot.primaryWindow else {
+                guard !snapshot.allWindows.isEmpty else {
                     throw UsageClientError.noRateLimit
                 }
                 print("Plan: \(snapshot.bucket.planType ?? "unknown")")
-                print("Remaining: \(UsagePresentation.remainingPercentage(for: window.usedPercent))")
-                print("Window: \(UsagePresentation.windowLabel(minutes: window.windowDurationMins))")
-                if let resetDate = window.resetDate {
-                    print("Reset date: \(UsagePresentation.detailedReset(resetDate))")
-                    print("Countdown: \(UsagePresentation.countdown(to: resetDate))")
+                for (index, window) in snapshot.allWindows.enumerated() {
+                    let label = snapshot.allWindows.count > 1
+                        ? "\(index == 0 ? "Primary" : "Secondary") window (\(UsagePresentation.windowLabel(minutes: window.windowDurationMins)))"
+                        : "Window (\(UsagePresentation.windowLabel(minutes: window.windowDurationMins)))"
+                    print("\(label): \(UsagePresentation.remainingPercentage(for: window.usedPercent)) remaining")
+                    if let resetDate = window.resetDate {
+                        print("  Reset date: \(UsagePresentation.detailedReset(resetDate))")
+                        print("  Countdown: \(UsagePresentation.countdown(to: resetDate))")
+                    }
                 }
             } catch {
                 let message = "Live usage check failed: \(error.localizedDescription)\n"

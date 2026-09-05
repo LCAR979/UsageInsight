@@ -112,6 +112,72 @@ enum SelfCheck {
         try require(dualDate.hasSuffix(UsagePresentation.absoluteReset(reset, locale: Locale(identifier: "en_US_POSIX"), timeZone: TimeZone(secondsFromGMT: 0)!)), "Dual-window reset target was not honored: \(dualDate)")
         try require(UsagePresentation.menuBarTitle(windows: [fiveHour], mode: .countdown, now: now) != dualCountdown, "Two-window title should differ from single-window title")
         try require(dualCountdown.contains(" | "), "Dual-window title should separate numbers with a pipe")
+
+        // Exact number ranges: a trailing "10" must not be located inside a
+        // leading "100" (regression for the miscolored-last-digit bug).
+        let full = RateLimitWindow(usedPercent: 0, windowDurationMins: 300, resetsAt: now.addingTimeInterval(4 * 3600).timeIntervalSince1970)
+        let nearlyUsed = RateLimitWindow(usedPercent: 90, windowDurationMins: 10_080, resetsAt: reset.timeIntervalSince1970)
+        let prefixParts = UsagePresentation.menuBarTitleParts(
+            windows: [full, nearlyUsed],
+            mode: .countdown,
+            now: now,
+            locale: Locale(identifier: "en_US_POSIX"),
+            timeZone: TimeZone(secondsFromGMT: 0)!
+        )
+        try require(prefixParts.title == "100 | 10 · 4h", "Prefix-number title is incorrect: \(prefixParts.title)")
+        try require(prefixParts.numberRanges.count == 2, "Expected exactly two number ranges")
+        if prefixParts.numberRanges.count == 2 {
+            try require(prefixParts.numberRanges[0] == NSRange(location: 0, length: 3), "First range must cover exactly '100': \(prefixParts.numberRanges[0])")
+            try require(prefixParts.numberRanges[1] == NSRange(location: 6, length: 2), "Second range must cover exactly '10', not '10' inside '100': \(prefixParts.numberRanges[1])")
+        }
+        // Date mode: number ranges must never bleed into the reset date/time
+        // (the date is locale-formatted and full of digits, e.g. "Aug 30 14:00").
+        let dateParts = UsagePresentation.menuBarTitleParts(
+            windows: [full, nearlyUsed],
+            mode: .date,
+            now: now,
+            locale: Locale(identifier: "en_US_POSIX"),
+            timeZone: TimeZone(secondsFromGMT: 0)!
+        )
+        let separator = (dateParts.title as NSString).range(of: " · ")
+        try require(separator.location != NSNotFound, "Date-mode title missing ' · ' separator: \(dateParts.title)")
+        for range in dateParts.numberRanges {
+            try require(range.location + range.length <= separator.location,
+                        "Number range bleeds into reset date/time: \(range) in \(dateParts.title)")
+        }
+
+        let singleParts = UsagePresentation.menuBarTitleParts(
+            windows: [fiveHour],
+            mode: .countdown,
+            now: now,
+            locale: Locale(identifier: "en_US_POSIX"),
+            timeZone: TimeZone(secondsFromGMT: 0)!
+        )
+        try require(singleParts.numberRanges == [NSRange(location: 0, length: 2)], "Single-window range should be the leading number: \(singleParts.numberRanges)")
+
+        // Decimal carry: rounding can gain a digit (9.5 → "10"), but the range
+        // must cover only the digits actually rendered ("9.5%"), never the dot.
+        let carryUp = RateLimitWindow(usedPercent: 90.5, windowDurationMins: 300, resetsAt: now.addingTimeInterval(4 * 3600).timeIntervalSince1970)
+        let carryParts = UsagePresentation.menuBarTitleParts(
+            windows: [carryUp],
+            mode: .countdown,
+            now: now,
+            locale: Locale(identifier: "en_US_POSIX"),
+            timeZone: TimeZone(secondsFromGMT: 0)!
+        )
+        try require(carryParts.title.hasPrefix("9.5%"), "Decimal-carry title should render the fractional percentage: \(carryParts.title)")
+        try require(carryParts.numberRanges == [NSRange(location: 0, length: 1)], "Decimal-carry range must cover only '9', not '9.': \(carryParts.numberRanges)")
+        let carryUpWide = RateLimitWindow(usedPercent: 0.5, windowDurationMins: 300, resetsAt: now.addingTimeInterval(4 * 3600).timeIntervalSince1970)
+        let carryWideParts = UsagePresentation.menuBarTitleParts(
+            windows: [carryUpWide],
+            mode: .countdown,
+            now: now,
+            locale: Locale(identifier: "en_US_POSIX"),
+            timeZone: TimeZone(secondsFromGMT: 0)!
+        )
+        try require(carryWideParts.title.hasPrefix("99.5%"), "Wide decimal-carry title is incorrect: \(carryWideParts.title)")
+        try require(carryWideParts.numberRanges == [NSRange(location: 0, length: 2)], "Wide decimal-carry range must cover only '99', not '99.': \(carryWideParts.numberRanges)")
+
     }
 
     private static func checkAnnouncementLogic() throws {

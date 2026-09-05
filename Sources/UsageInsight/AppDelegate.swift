@@ -142,16 +142,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let focusedIndex = effectiveResetFocusIndex(windowCount: windows.count)
         let focusedWindow = windows[focusedIndex]
-        let baseTitle = UsagePresentation.menuBarTitle(
+        let parts = UsagePresentation.menuBarTitleParts(
             windows: windows,
             mode: displayMode,
             resetWindow: focusedWindow
         )
+        let baseTitle = parts.title
         let title = announcementLevel == .early ? "⚠ \(baseTitle)" : baseTitle
 
-        let colorings = windows.map { window in
-            (UsagePresentation.menuBarNumber(for: window),
-             UsagePresentation.remainingPercent(for: window.usedPercent))
+        // The marker prepends two UTF-16 units ("⚠" + space), so exact ranges
+        // shift right by that amount when present.
+        let offset = (title as NSString).length - (baseTitle as NSString).length
+        let colorings: [(NSRange, Double)] = parts.numberRanges.enumerated().map { index, range in
+            (NSRange(location: range.location + offset, length: range.length),
+             UsagePresentation.remainingPercent(for: windows[index].usedPercent))
         }
         setStatusTitle(title, colorings: colorings, alertLevel: announcementLevel)
 
@@ -183,7 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setStatusTitle(
         _ title: String,
-        colorings: [(String, Double)] = [],
+        colorings: [(NSRange, Double)] = [],
         alertLevel: ResetAlertLevel = .none
     ) {
         guard let button = statusItem.button else { return }
@@ -199,14 +203,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ]
         )
 
-        for (text, remainingPercent) in colorings where !text.isEmpty {
-            for range in ranges(of: text, in: title) {
-                attributedTitle.addAttribute(
-                    .foregroundColor,
-                    value: usageColor(for: remainingPercent),
-                    range: range
-                )
-            }
+        for (range, remainingPercent) in colorings where range.length > 0 {
+            attributedTitle.addAttribute(
+                .foregroundColor,
+                value: usageColor(for: remainingPercent),
+                range: range
+            )
         }
 
         if alertLevel == .early {
@@ -221,19 +223,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         button.attributedTitle = attributedTitle
-    }
-
-    private func ranges(of needle: String, in text: String) -> [NSRange] {
-        let full = (text as NSString)
-        var ranges: [NSRange] = []
-        var location = 0
-        while location < full.length {
-            let found = full.range(of: needle, options: [], range: NSRange(location: location, length: full.length - location))
-            if found.location == NSNotFound { break }
-            ranges.append(found)
-            location = found.location + found.length
-        }
-        return ranges
     }
 
     /// Index of the window whose reset is shown in the menu bar. Defaults to the

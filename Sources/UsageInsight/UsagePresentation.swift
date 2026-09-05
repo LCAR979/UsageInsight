@@ -36,21 +36,63 @@ struct UsagePresentation {
         locale: Locale = .current,
         timeZone: TimeZone = .current
     ) -> String {
+        menuBarTitleParts(
+            windows: windows,
+            mode: mode,
+            resetWindow: resetWindow,
+            now: now,
+            locale: locale,
+            timeZone: timeZone
+        ).title
+    }
+
+    /// The menu-bar title together with the exact `NSRange` of each window's
+    /// number inside it. Callers use the ranges to color each number precisely
+    /// — substring re-searching is ambiguous when one number is a prefix of
+    /// another (e.g. a trailing `10` would otherwise match inside a leading
+    /// `100`, miscoloring the last digit of `100`).
+    static func menuBarTitleParts(
+        windows: [RateLimitWindow],
+        mode: ResetDisplayMode,
+        resetWindow: RateLimitWindow? = nil,
+        now: Date = Date(),
+        locale: Locale = .current,
+        timeZone: TimeZone = .current
+    ) -> (title: String, numberRanges: [NSRange]) {
         guard windows.count > 1 else {
-            return menuBarTitle(
-                for: windows.first ?? RateLimitWindow(usedPercent: 0, windowDurationMins: nil, resetsAt: nil),
+            let window = windows.first ?? RateLimitWindow(usedPercent: 0, windowDurationMins: nil, resetsAt: nil)
+            let title = menuBarTitle(
+                for: window,
                 mode: mode,
                 now: now,
                 locale: locale,
                 timeZone: timeZone
             )
+            // In the single-window case the number is the leading integer of
+            // the `remainingPercentage` prefix, so it always starts at index 0.
+            // Derive the length from the actually rendered prefix instead of
+            // `menuBarNumber`: rounding can gain a digit (e.g. 9.5 → "10"),
+            // which would otherwise color the decimal point of "9.5%".
+            let prefix = remainingPercentage(for: window.usedPercent)
+            let digitCount = prefix.prefix(while: { $0.isASCII && $0.isNumber }).utf16.count
+            return (title, [NSRange(location: 0, length: digitCount)])
         }
+
         let numberParts = windows.map { menuBarNumber(for: $0) }
+        let joined = numberParts.joined(separator: " | ")
         let countdownPart = resetText(for: resetWindow ?? windows[0], mode: mode, now: now, locale: locale, timeZone: timeZone)
-        guard !countdownPart.isEmpty else {
-            return numberParts.joined(separator: " | ")
+        let title = countdownPart.isEmpty ? joined : "\(joined) · \(countdownPart)"
+
+        // Walk the layout `number | number` to record each number's exact range.
+        var ranges: [NSRange] = []
+        var location = 0
+        for (index, part) in numberParts.enumerated() {
+            ranges.append(NSRange(location: location, length: (part as NSString).length))
+            if index < numberParts.count - 1 {
+                location += (part as NSString).length + " | ".count
+            }
         }
-        return "\(numberParts.joined(separator: " | ")) · \(countdownPart)"
+        return (title, ranges)
     }
 
     /// The integer remaining amount a window renders as in the menu bar, e.g.

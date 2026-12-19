@@ -141,6 +141,43 @@ struct UsagePresentation {
         return String(format: "%.1f%%", clamped)
     }
 
+    /// Compact menu-bar badge for the day's cumulative cache hit rate, e.g. `CH97.9%`.
+    /// The `CH` prefix keeps it distinct from the context badge (`CXT…`) and from
+    /// the bare quota numbers next to them.
+    static func cacheRateBadge(_ percent: Double) -> String {
+        "CH\(cacheRatePercentage(percent))"
+    }
+
+    /// Always one decimal: a rounded integer hides the difference between a 96%
+    /// and a 98% day, and those differ tenfold in fresh input tokens.
+    static func cacheRatePercentage(_ percent: Double) -> String {
+        String(format: "%.1f%%", min(max(percent, 0), 100))
+    }
+
+    /// Compact menu-bar badge for the active session's context fill.
+    static func contextBadge(_ percent: Double) -> String {
+        "\(SessionContext.badgePrefix)\(contextPercentage(percent))"
+    }
+
+    static func contextPercentage(_ percent: Double) -> String {
+        String(format: "%.1f%%", min(max(percent, 0), 100))
+    }
+
+    /// Compact `218k/258k` detail for the tooltip and menu, where there is room.
+    static func contextDetail(promptTokens: Int, contextWindow: Int) -> String {
+        "\(tokenCount(promptTokens)) / \(tokenCount(contextWindow))"
+    }
+
+    static func tokenCount(_ count: Int) -> String {
+        if count < 1_000 {
+            return "\(count)"
+        }
+        if count < 1_000_000 {
+            return "\(Int((Double(count) / 1_000).rounded()))k"
+        }
+        return String(format: "%.2fM", Double(count) / 1_000_000)
+    }
+
     static func remainingPercent(for usedPercent: Double) -> Double {
         100 - min(max(usedPercent, 0), 100)
     }

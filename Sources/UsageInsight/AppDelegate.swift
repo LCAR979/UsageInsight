@@ -4,7 +4,7 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let displayModeKey = "resetDisplayMode"
     private static let resetFocusKey = "menuBarResetWindowIndex"
-    private static let refreshInterval: TimeInterval = 5 * 60
+    private static let refreshInterval: TimeInterval = 30
     private static let monitorEnabledKey = "resetMonitorEnabled"
     private static let monitorAccountsKey = "resetMonitorAccounts"
     private static let announcementCacheKey = "resetAnnouncementCache"
@@ -14,6 +14,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let defaults = UserDefaults.standard
 
     private var snapshot: UsageSnapshot?
+    private var cacheHitRate: CacheHitRate?
+    private let selectionMonitor = SelectionMonitor()
+    private var selectedChat: SelectedChat?
+    private var sessionContext: SessionContext? { selectedChat?.context }
+    private var selectionTask: Task<Void, Never>?
     private var displayMode: ResetDisplayMode
     private var latestError: Error?
     private var isRefreshing = false
@@ -35,6 +40,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         configureStatusItem()
         scheduleTimers()
+        selectionTask = Task { [weak self] in
+            while !Task.isCancelled, let self {
+                let chat = await selectionMonitor.sample(pid: SelectionMonitor.desktopPID)
+                if selectedChat != chat {
+                    selectedChat = chat
+                    updateStatusItem()
+                }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+        }
         loadCachedAnnouncement()
         scheduleMonitor()
         refreshUsage()
@@ -42,6 +57,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        selectionTask?.cancel()
         refreshTimer?.invalidate()
         displayTimer?.invalidate()
         monitorTimer?.invalidate()
@@ -63,7 +79,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshTimer = Timer.scheduledTimer(
             timeInterval: Self.refreshInterval,
             target: self,
-            selector: #selector(refreshNow),
+            selector: #selector(refreshUsage),
             userInfo: nil,
             repeats: true
         )
@@ -92,11 +108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateStatusItem()
     }
 
-    @objc private func refreshNow() {
-        refreshUsage()
-    }
-
-    private func refreshUsage() {
+    @objc private func refreshUsage() {
         guard !isRefreshing else { return }
         isRefreshing = true
         if snapshot == nil {
@@ -113,6 +125,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } catch {
                 latestError = error
             }
+            cacheHitRate = await Task.detached(priority: .utility) {
+                CacheHitRateReader().today()
+            }.value
             isRefreshing = false
             updateStatusItem()
         }
@@ -128,7 +143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let button = statusItem.button else { return }
 
         guard let snapshot else {
-            setStatusTitle("GPT !")
+            setStatusTitle(latestError == nil ? "GPT …" : "GPT !")
             button.toolTip = latestError?.localizedDescription ?? "ChatGPT usage is unavailable."
             return
         }
@@ -148,37 +163,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             resetWindow: focusedWindow
         )
         let baseTitle = parts.title
-        let title = announcementLevel == .early ? "⚠ \(baseTitle)" : baseTitle
+        // Leading markers keep the quota numbers first, so their highlight ranges
+        // stay at a fixed offset from the start of the title. The context badge is
+        // only added once the session is close enough to compaction to act on.
+        var titlePrefix = announcementLevel == .early ? "⚠ " : ""
+        if let percent = cacheHitRate?.percent {
+            titlePrefix += "\(UsagePresentation.cacheRateBadge(percent)) "
+        }
+        let prefixLength = (titlePrefix as NSString).length
+        var contextRange: NSRange?
+        if let context = sessionContext, let percent = context.percent, context.reachedWarningThreshold() {
+            let badge = "\(UsagePresentation.contextBadge(percent)) "
+            contextRange = NSRange(location: prefixLength, length: (badge as NSString).length - 1)
+            titlePrefix += badge
+        }
+        let title = titlePrefix + baseTitle
 
-        // The marker prepends two UTF-16 units ("⚠" + space), so exact ranges
-        // shift right by that amount when present.
+        // The markers prepend text, so exact ranges shift right by that amount.
         let offset = (title as NSString).length - (baseTitle as NSString).length
-        let colorings: [(NSRange, Double)] = parts.numberRanges.enumerated().map { index, range in
-            (NSRange(location: range.location + offset, length: range.length),
-             UsagePresentation.remainingPercent(for: windows[index].usedPercent))
+        var colorings: [(NSRange, NSColor)] = parts.numberRanges.enumerated().map { index, range in
+            let color = usageColor(for: UsagePresentation.remainingPercent(for: windows[index].usedPercent))
+            return (NSRange(location: range.location + offset, length: range.length), color)
+        }
+        if let contextRange, let percent = sessionContext?.percent {
+            colorings.append((contextRange, contextColor(for: percent)))
         }
         setStatusTitle(title, colorings: colorings, alertLevel: announcementLevel)
 
-        let details = windows.enumerated().map { index, window in
+        var details = windows.map { window in
             let label = UsagePresentation.windowLabel(minutes: window.windowDurationMins)
-            let remaining = UsagePresentation.remainingPercentage(for: window.usedPercent)
-            let focused = index == focusedIndex ? " (menu-bar reset)" : ""
-            if let resetDate = window.resetDate {
-                return "\(label) window\(focused): \(remaining) remaining, resets \(UsagePresentation.detailedReset(resetDate))"
-            }
-            return "\(label) window\(focused): \(remaining) remaining"
+            let left = UsagePresentation.remainingPercentage(for: window.usedPercent)
+            return "\(label)   \(left) left   \(UsagePresentation.resetText(for: window, mode: displayMode.toggled))"
         }
-        let prefix: String
-        switch announcementLevel {
-        case .early:
-            prefix = "⚠ Early Codex reset announced — click for details. "
-        case .info:
-            prefix = "Reset announcement detected — see right-click menu. "
-        case .none:
-            prefix = ""
+        if let percent = cacheHitRate?.percent {
+            details.append("Cache today   \(UsagePresentation.cacheRatePercentage(percent))")
         }
-        button.toolTip = prefix + details.joined(separator: "; ") +
-            ". Left-click to switch reset display; right-click for details."
+        details.append("Context   " + (sessionContext?.percent.map { UsagePresentation.contextPercentage($0) } ?? "—"))
+        if announcementLevel == .early { details.append("Click for early reset details") }
+        button.toolTip = details.joined(separator: "\n")
+    }
+
+    /// Context warns earlier than the quota colors do: compaction was measured to
+    /// start around 85% of the window, so 75% is where it becomes worth acting on.
+    private func contextColor(for percent: Double) -> NSColor {
+        percent >= SessionContext.criticalPercent ? .systemRed : .systemOrange
     }
 
     private func clamp(_ value: Int, to bound: Int) -> Int {
@@ -187,7 +215,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setStatusTitle(
         _ title: String,
-        colorings: [(NSRange, Double)] = [],
+        colorings: [(NSRange, NSColor)] = [],
         alertLevel: ResetAlertLevel = .none
     ) {
         guard let button = statusItem.button else { return }
@@ -203,10 +231,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ]
         )
 
-        for (range, remainingPercent) in colorings where range.length > 0 {
+        for (range, color) in colorings where range.length > 0 {
             attributedTitle.addAttribute(
                 .foregroundColor,
-                value: usageColor(for: remainingPercent),
+                value: color,
                 range: range
             )
         }
@@ -261,99 +289,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func buildContextMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
+        let dashboard = actionItem("Usage Dashboard", action: #selector(openUsageDashboard))
 
         if let snapshot {
-            let title = snapshot.bucket.limitName ?? "ChatGPT / Codex usage"
-            menu.addItem(informationalItem(title))
+            let windows = snapshot.allWindows
+            let focus = effectiveResetFocusIndex(windowCount: windows.count)
+            for (index, window) in windows.enumerated() {
+                let label = UsagePresentation.windowLabel(minutes: window.windowDurationMins)
+                let left = UsagePresentation.remainingPercentage(for: window.usedPercent)
+                let reset = UsagePresentation.resetText(for: window, mode: displayMode)
+                let title = "\(label)    \(left) left" + (reset.isEmpty ? "" : "    ·    Reset \(reset)")
+                let row = actionItem(title, action: #selector(setResetFocus(_:)))
+                row.state = index == focus ? .on : .off
+                row.toolTip = "Show this reset in the menu bar"
+                row.tag = index
+                menu.addItem(row)
+            }
+            var details = [snapshot.bucket.planType?.capitalized, "Updated \(timeOnly(snapshot.fetchedAt))"].compactMap { $0 }
+            if let count = snapshot.availableResetCredits, count > 0 { details.append("Reset credits: \(count)") }
+            dashboard.toolTip = details.joined(separator: " · ")
+        }
+        if let latestError {
+            let error = informationalItem(snapshot == nil ? "Usage unavailable" : "Showing last known usage")
+            error.toolTip = latestError.localizedDescription
+            menu.addItem(error)
+        } else if snapshot == nil {
+            menu.addItem(informationalItem("Loading usage…"))
+        }
 
-            for (index, window) in snapshot.allWindows.enumerated() {
-                let name = snapshot.allWindows.count > 1
-                    ? "\(index == 0 ? "Primary" : "Secondary") (\(UsagePresentation.windowLabel(minutes: window.windowDurationMins)))"
-                    : "\(UsagePresentation.windowLabel(minutes: window.windowDurationMins)) window"
-                menu.addItem(informationalItem("\(name): \(UsagePresentation.remainingPercentage(for: window.usedPercent)) remaining"))
-                if let resetDate = window.resetDate {
-                    menu.addItem(informationalItem("  Resets: \(UsagePresentation.detailedReset(resetDate))"))
-                    menu.addItem(informationalItem("  Remaining: \(UsagePresentation.countdown(to: resetDate))"))
-                }
-            }
-
-            if snapshot.allWindows.count > 1 {
-                let focusMenu = NSMenu()
-                let currentFocus = effectiveResetFocusIndex(windowCount: snapshot.allWindows.count)
-                for (index, window) in snapshot.allWindows.enumerated() {
-                    let label = UsagePresentation.windowLabel(minutes: window.windowDurationMins)
-                    let resetText = window.resetDate.map {
-                        UsagePresentation.detailedReset($0)
-                    } ?? "unknown"
-                    let item = actionItem("\(label) window — resets \(resetText)", action: #selector(setResetFocus(_:)))
-                    item.tag = index
-                    item.state = currentFocus == index ? .on : .off
-                    focusMenu.addItem(item)
-                }
-                let focusItem = NSMenuItem(title: "Menu bar reset shows", action: nil, keyEquivalent: "")
-                focusItem.submenu = focusMenu
-                menu.addItem(focusItem)
-            }
-
-            if let planType = snapshot.bucket.planType, !planType.isEmpty {
-                menu.addItem(informationalItem("Plan: \(planType.capitalized)"))
-            }
-            if let count = snapshot.availableResetCredits, count > 0 {
-                menu.addItem(informationalItem("Available reset credits: \(count)"))
-            }
-            menu.addItem(informationalItem("Updated: \(timeOnly(snapshot.fetchedAt))"))
-        } else if let latestError {
-            menu.addItem(informationalItem("Usage unavailable"))
-            menu.addItem(informationalItem(latestError.localizedDescription))
+        menu.addItem(.separator())
+        if let context = sessionContext, let percent = context.percent {
+            let detail = UsagePresentation.contextDetail(promptTokens: context.promptTokens, contextWindow: context.contextWindow)
+            menu.addItem(informationalItem("Context    \(UsagePresentation.contextPercentage(percent))    ·    \(detail)"))
         } else {
-            menu.addItem(informationalItem("Loading ChatGPT usage…"))
+            menu.addItem(informationalItem("Context    —"))
+        }
+        if let agents = selectedChat?.agents, !agents.isEmpty {
+            let count = agents.filter { $0.state == .working }.count
+            let item = NSMenuItem(title: "Agents    \(count) working · \(agents.count) total", action: nil, keyEquivalent: "")
+            let list = NSMenu()
+            for agent in agents {
+                let row = actionItem("\(agent.name.prefix(38))    ·    \(agent.state.rawValue)", action: #selector(openAgent(_:)))
+                row.representedObject = agent.id
+                row.toolTip = agent.updated.map { "Last activity: \(UsagePresentation.detailedReset($0))" }
+                list.addItem(row)
+            }
+            item.submenu = list
+            menu.addItem(item)
+        }
+        if announcementLevel != .none, announcement?.newestResetPost != nil {
+            let text = announcementLevel == .early ? "⚠ Early reset…" : "Reset announcement…"
+            menu.addItem(actionItem(text, action: #selector(showAnnouncementDetails)))
         }
 
         menu.addItem(.separator())
-
-        let toggleTitle = displayMode == .date
-            ? "Show reset countdown"
-            : "Show reset date"
-        menu.addItem(actionItem(toggleTitle, action: #selector(toggleDisplayModeFromMenu)))
-
-        let refreshItem = actionItem("Refresh Now", action: #selector(refreshNow))
-        refreshItem.keyEquivalent = "r"
-        refreshItem.isEnabled = !isRefreshing
-        menu.addItem(refreshItem)
-
-        menu.addItem(actionItem("Open Usage Dashboard", action: #selector(openUsageDashboard)))
-        menu.addItem(actionItem("Locate Codex CLI…", action: #selector(locateCodexCLI)))
-
-        if let announcement, announcementLevel != .none, let post = announcement.newestResetPost {
-            menu.addItem(.separator())
-            let header = informationalItem(announcementLevel == .early
-                ? "⚠ Early reset announced"
-                : "Reset announcement detected")
-            header.attributedTitle = NSAttributedString(
-                string: header.title,
-                attributes: [.foregroundColor: NSColor.systemOrange]
-            )
-            menu.addItem(header)
-            menu.addItem(informationalItem("By: \(post.authorName) (@\(post.handle))"))
-            if let announced = announcement.announcedResetAt {
-                menu.addItem(informationalItem("Announced reset: \(UsagePresentation.detailedReset(announced))"))
-            }
-            if let theoretical = snapshot?.primaryWindow?.resetDate {
-                menu.addItem(informationalItem("Your scheduled reset: \(UsagePresentation.detailedReset(theoretical))"))
-            }
-            menu.addItem(informationalItem("Posted: \(timeOnly(post.publishedAt)) · \(post.source)"))
-            for note in announcement.aggregatorNotes.prefix(2) {
-                menu.addItem(informationalItem(note))
-            }
-            menu.addItem(actionItem("Open Announcement", action: #selector(openAnnouncement)))
+        menu.addItem(dashboard)
+        let settings = NSMenu()
+        settings.autoenablesItems = false
+        let countdown = actionItem("Reset countdown", action: #selector(toggleDisplayModeFromMenu))
+        countdown.state = displayMode == .countdown ? .on : .off
+        settings.addItem(countdown)
+        let monitor = actionItem("Monitor reset announcements", action: #selector(toggleMonitorEnabled))
+        monitor.state = monitorEnabled ? .on : .off
+        if monitorEnabled, let announcement {
+            let status = announcement.sourceErrors.isEmpty ? "All sources healthy" : announcement.sourceErrors.joined(separator: "\n")
+            monitor.toolTip = "Updated \(timeOnly(announcement.fetchedAt))\n\(status)"
         }
-
-        menu.addItem(.separator())
-        let monitorItem = NSMenuItem(title: "Reset Monitor", action: nil, keyEquivalent: "")
-        monitorItem.submenu = buildResetMonitorMenu()
-        menu.addItem(monitorItem)
-        menu.addItem(actionItem("Quit UsageInsight", action: #selector(quitApplication)))
+        settings.addItem(monitor)
+        let options = NSMenuItem(title: "Settings", action: nil, keyEquivalent: "")
+        options.submenu = settings
+        menu.addItem(options)
+        menu.addItem(actionItem("Quit", action: #selector(quitApplication)))
         return menu
+    }
+
+    @objc private func openAgent(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String, UUID(uuidString: id) != nil,
+              let url = URL(string: "codex://threads/\(id)") else { return }
+        NSWorkspace.shared.open(url)
     }
 
     private func informationalItem(_ title: String) -> NSMenuItem {
@@ -391,30 +404,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func openUsageDashboard() {
         guard let url = URL(string: "https://chatgpt.com/codex/settings/usage") else { return }
         NSWorkspace.shared.open(url)
-    }
-
-    @objc private func locateCodexCLI() {
-        let panel = NSOpenPanel()
-        panel.title = "Locate the Codex CLI executable"
-        panel.message = "Choose the codex executable. The path is stored locally in UserDefaults."
-        panel.prompt = "Choose Codex"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.showsHiddenFiles = true
-
-        panel.begin { [weak self] response in
-            guard response == .OK, let url = panel.url, let self else { return }
-            guard FileManager.default.isExecutableFile(atPath: url.path) else {
-                latestError = UsageClientError.couldNotStart("The selected file is not executable.")
-                updateStatusItem()
-                return
-            }
-            CodexLocator().save(url: url)
-            snapshot = nil
-            latestError = nil
-            refreshUsage()
-        }
     }
 
     // MARK: - Reset announcement monitor
@@ -495,10 +484,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func refreshAnnouncementsNow() {
-        checkAnnouncements()
-    }
-
     @objc private func toggleMonitorEnabled() {
         monitorEnabled.toggle()
         if monitorEnabled {
@@ -509,92 +494,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateStatusItem()
     }
 
-    @objc private func editMonitoredAccounts() {
+    @objc private func showAnnouncementDetails() {
+        guard let post = announcement?.newestResetPost else { return }
         let alert = NSAlert()
-        alert.messageText = "Reset announcement monitor accounts"
-        alert.informativeText = "Bluesky handles to watch, comma-separated. They mirror the X accounts that announce Codex/ChatGPT usage resets (default: two mirrors of Tibo, @thsottiaux)."
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 380, height: 24))
-        field.stringValue = monitoredAccounts.joined(separator: ", ")
-        alert.accessoryView = field
-        alert.addButton(withTitle: "Save")
-        alert.addButton(withTitle: "Cancel")
-        alert.window.initialFirstResponder = field
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-
-        let handles = field.stringValue
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        defaults.set(handles, forKey: Self.monitorAccountsKey)
-        checkAnnouncements()
-    }
-
-    @objc private func openAnnouncement() {
-        guard let url = announcement?.newestResetPost.flatMap({ URL(string: $0.url) }) else {
-            return
+        alert.alertStyle = announcementLevel == .early ? .warning : .informational
+        alert.messageText = announcementLevel == .early ? "Early Codex reset" : "Codex reset announcement"
+        var lines: [String] = []
+        if let date = post.effectiveResetAt {
+            lines.append("Announced reset: \(UsagePresentation.absoluteReset(date))")
+        } else {
+            lines.append("Posted: \(UsagePresentation.absoluteReset(post.publishedAt))")
         }
-        NSWorkspace.shared.open(url)
-    }
-
-    private func showAnnouncementDetails() {
-        guard let announcement, let post = announcement.newestResetPost else { return }
-
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "Early Codex reset announced"
-        alert.addButton(withTitle: "Open Announcement")
+        if let date = snapshot?.primaryWindow?.resetDate {
+            lines.append("Scheduled reset: \(UsagePresentation.absoluteReset(date))")
+        }
+        lines.append("Source: \(post.authorName)")
+        alert.informativeText = lines.joined(separator: "\n")
         alert.addButton(withTitle: "OK")
-
-        var info = "A reset was announced that is earlier than your scheduled reset — your usage plan may reset sooner than expected.\n\n"
-        if let announced = announcement.announcedResetAt {
-            info += "• Announced reset: \(UsagePresentation.detailedReset(announced))\n"
-        }
-        if let theoretical = snapshot?.primaryWindow?.resetDate {
-            info += "• Your scheduled reset: \(UsagePresentation.detailedReset(theoretical))\n"
-        }
-        info += "• Source: \(post.authorName) (@\(post.handle)) · \(post.source)\n"
-        info += "• Posted: \(UsagePresentation.detailedReset(post.publishedAt))\n\n"
-        info += "\"\(post.text)\""
-        for note in announcement.aggregatorNotes {
-            info += "\n\n\(note)"
-        }
-        alert.informativeText = info
-
+        alert.addButton(withTitle: "View post")
         NSApp.activate(ignoringOtherApps: true)
-        let response = alert.runModal()
-        if response == .alertFirstButtonReturn {
-            if let url = URL(string: post.url) {
-                NSWorkspace.shared.open(url)
-            }
+        if alert.runModal() == .alertSecondButtonReturn, let url = URL(string: post.url) {
+            NSWorkspace.shared.open(url)
         }
-    }
-
-    private func buildResetMonitorMenu() -> NSMenu {
-        let menu = NSMenu()
-
-        let enabledItem = NSMenuItem(title: "Monitor reset announcements", action: #selector(toggleMonitorEnabled), keyEquivalent: "")
-        enabledItem.target = self
-        enabledItem.state = monitorEnabled ? .on : .off
-        menu.addItem(enabledItem)
-
-        let refreshItem = actionItem("Refresh Announcements Now", action: #selector(refreshAnnouncementsNow))
-        refreshItem.isEnabled = !isCheckingAnnouncements
-        menu.addItem(refreshItem)
-        menu.addItem(actionItem("Edit Monitored Accounts…", action: #selector(editMonitoredAccounts)))
-
-        if let announcement {
-            menu.addItem(.separator())
-            menu.addItem(informationalItem("Updated: \(timeOnly(announcement.fetchedAt))"))
-            if announcement.sourceErrors.isEmpty {
-                menu.addItem(informationalItem("All sources healthy"))
-            } else {
-                for error in announcement.sourceErrors.prefix(2) {
-                    menu.addItem(informationalItem(error))
-                }
-            }
-        }
-        return menu
     }
 
     @objc private func quitApplication() {

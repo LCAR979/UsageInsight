@@ -6,7 +6,7 @@ enum CodexLocatorError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .notFound:
-            return "Codex CLI was not found. Install Codex, sign in with ChatGPT, then choose Locate Codex CLI from the right-click menu."
+            return "Codex CLI was not found. Install Codex and sign in with ChatGPT. UsageInsight retries automatically."
         }
     }
 }
@@ -34,10 +34,6 @@ struct CodexLocator {
         }
 
         throw CodexLocatorError.notFound
-    }
-
-    func save(url: URL) {
-        defaults.set(url.path, forKey: Self.savedPathKey)
     }
 
     private func candidateURLs() -> [URL] {

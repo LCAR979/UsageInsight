@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 
 enum SelfCheckError: LocalizedError {
     case failed(String)
@@ -15,7 +16,49 @@ enum SelfCheck {
         try checkResponseDecoding()
         try checkFormatting()
         try checkAnnouncementLogic()
+        try checkCacheHitRate()
+        try checkSessionContext()
+        try checkAgentActivity()
         print("All UsageInsight self-checks passed.")
+    }
+
+    private static func checkAgentActivity() throws {
+        func events(_ types: String...) -> Data {
+            Data(types.map { "{\"type\":\"event_msg\",\"payload\":{\"type\":\"\($0)\"}}" }.joined(separator: "\n").utf8)
+        }
+        try require(ChatAgent.activity(events("task_started", "task_complete")) == .done, "Completed agent still active")
+        try require(ChatAgent.activity(events("task_complete", "task_started")) == .working, "Follow-up ignored")
+        try require(ChatAgent.activity(events("item_completed", "turn_aborted")) == .stopped, "Abort ignored")
+        try require(ChatAgent.activity(Data()) == .unknown, "No evidence of agent activity")
+
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let child = UUID().uuidString, nested = UUID().uuidString
+        let active = home.appendingPathComponent("agent.jsonl")
+        let completed = home.appendingPathComponent("nested.jsonl")
+        try events("task_started").write(to: active)
+        try events("task_complete").write(to: completed)
+        var fixture: OpaquePointer?
+        defer { sqlite3_close(fixture) }
+        let sql = """
+            CREATE TABLE threads (id TEXT, agent_nickname TEXT, agent_role TEXT, rollout_path TEXT, created_at INT);
+            CREATE TABLE thread_spawn_edges(parent_thread_id TEXT, child_thread_id TEXT, status TEXT);
+            INSERT INTO threads VALUES ('\(child)','Review','','\(active.path)',1), ('\(nested)','Tests','','\(completed.path)',2);
+            INSERT INTO thread_spawn_edges VALUES ('root','\(child)','open'), ('\(child)','\(nested)','open');
+            """
+        guard sqlite3_open(home.appendingPathComponent("state_5.sqlite").path, &fixture) == SQLITE_OK,
+              sqlite3_exec(fixture, sql, nil, nil, nil) == SQLITE_OK,
+              let db = ChatIndex(home: home) else { throw SelfCheckError.failed("Agent fixture unavailable") }
+        let list = db.agents(for: "root", previous: [])
+        try require(list.map(\.state) == [.done, .working], "Nested status did not follow rollout events")
+        try require(db.agents(for: "other", previous: list).isEmpty, "Unrelated chat inherited agents")
+        let idle = db.agents(for: "root", previous: list, now: Date().addingTimeInterval(130))
+        try require(idle.map(\.state) == [.done, .quiet], "Quiet agent still shown working")
+        try events("task_complete").write(to: active)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(140)], ofItemAtPath: active.path)
+        try require(db.agents(for: "root", previous: idle).allSatisfy { $0.state == .done }, "Completion missed")
+
     }
 
     private static func require(_ condition: @autoclosure () -> Bool, _ message: String) throws {
@@ -278,5 +321,200 @@ enum SelfCheck {
             ) == .none,
             "Stale announcement was flagged"
         )
+    }
+
+    /// The cache reader has to cope with both rollout shapes Codex has written,
+    /// with records that spill past midnight into the previous day's directory,
+    /// and with repeated legacy totals that must not be counted twice.
+    private static func checkCacheHitRate() throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory
+            .appendingPathComponent("usageinsight-cache-selfcheck-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fileManager.removeItem(at: root) }
+
+        func write(_ lines: [String], to relativePath: String) throws {
+            let url = root.appendingPathComponent(relativePath)
+            try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try lines.joined(separator: "\n").appending("\n").write(to: url, atomically: true, encoding: .utf8)
+        }
+
+        func sessionRecord(_ timestamp: String, input: Int, cached: Int) -> String {
+            """
+            {"timestamp":"\(timestamp)","type":"token_usage_record","payload":{"thread_id":"t1","usage":{"input_tokens":\(input),"cached_input_tokens":\(cached),"cache_write_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":\(input + 5)}}}
+            """
+        }
+
+        func legacyRecord(_ timestamp: String, lastInput: Int, lastCached: Int, totalInput: Int, totalCached: Int) -> String {
+            """
+            {"timestamp":"\(timestamp)","type":"event_msg","payload":{"type":"token_count","thread_id":"t2","info":{"total_token_usage":{"input_tokens":\(totalInput),"cached_input_tokens":\(totalCached),"output_tokens":5},"last_token_usage":{"input_tokens":\(lastInput),"cached_input_tokens":\(lastCached),"cache_write_input_tokens":0,"output_tokens":5,"total_tokens":\(lastInput + 5)}}}}
+            """
+        }
+
+        // A durable record and its UI twin: counted once. Plus a legacy-only
+        // event that has no twin, and an out-of-window record that is ignored.
+        try write(
+            [
+                sessionRecord("2026-03-05T03:00:00.000Z", input: 1000, cached: 900),
+                legacyRecord("2026-03-05T03:00:00.400Z", lastInput: 1000, lastCached: 900, totalInput: 1000, totalCached: 900),
+                legacyRecord("2026-03-05T03:30:00.000Z", lastInput: 300, lastCached: 150, totalInput: 1300, totalCached: 1050),
+                sessionRecord("2026-03-05T13:00:00.000Z", input: 1000, cached: 0)
+            ],
+            to: "sessions/2026/03/05/rollout-2026-03-05T03-00-00-test.jsonl"
+        )
+        // Legacy-only file: the repeated cumulative total consumed nothing, so the
+        // second event must be skipped while the third one counts.
+        try write(
+            [
+                legacyRecord("2026-03-05T04:00:00.000Z", lastInput: 200, lastCached: 100, totalInput: 200, totalCached: 100),
+                legacyRecord("2026-03-05T04:00:10.000Z", lastInput: 200, lastCached: 100, totalInput: 200, totalCached: 100),
+                legacyRecord("2026-03-05T05:00:00.000Z", lastInput: 200, lastCached: 100, totalInput: 400, totalCached: 200)
+            ],
+            to: "sessions/2026/03/05/rollout-2026-03-05T04-00-00-test.jsonl"
+        )
+        // A session that started before midnight keeps writing to the previous
+        // day's directory; its in-window record still belongs to this window.
+        try write(
+            [sessionRecord("2026-03-05T01:00:00.000Z", input: 400, cached: 300)],
+            to: "sessions/2026/03/04/rollout-2026-03-04T23-30-00-test.jsonl"
+        )
+        try write([], to: "archived_sessions/empty.jsonl")
+
+        let timeZone = TimeZone(identifier: "UTC") ?? .current
+        let start = try requireDate("2026-03-05T00:00:00Z")
+        let end = try requireDate("2026-03-05T12:00:00Z")
+        let rate = CacheHitRateReader(codexHome: root).rate(from: start, to: end, timeZone: timeZone)
+
+        try require(rate.promptTokens == 2100, "Cache prompt tokens were \(rate.promptTokens), expected 2100")
+        try require(rate.cachedTokens == 1550, "Cache read tokens were \(rate.cachedTokens), expected 1550")
+        guard let percent = rate.percent else {
+            throw SelfCheckError.failed("Cache hit rate was not computed")
+        }
+        try require(abs(percent - 73.809) < 0.01, "Cache hit rate was \(percent), expected 73.8")
+        try require(UsagePresentation.cacheRateBadge(percent) == "CH73.8%", "Cache badge was \(UsagePresentation.cacheRateBadge(percent)), expected CH73.8%")
+
+        // Same-day rollouts that recorded nothing must not report a rate.
+        let emptyStart = try requireDate("2026-03-06T00:00:00Z")
+        let emptyEnd = try requireDate("2026-03-06T12:00:00Z")
+        let empty = CacheHitRateReader(codexHome: root)
+            .rate(from: emptyStart, to: emptyEnd, timeZone: timeZone)
+        try require(empty.percent == nil, "Empty window reported a cache hit rate")
+        try require(CacheHitRate().percent == nil, "Empty totals reported a cache hit rate")
+        try require(UsagePresentation.cacheRatePercentage(-3) == "0.0%", "Cache percentage did not clamp low values")
+        try require(UsagePresentation.cacheRatePercentage(140) == "100.0%", "Cache percentage did not clamp high values")
+        try require(UsagePresentation.cacheRatePercentage(97) == "97.0%", "Cache percentage is not showing one decimal")
+        try require(UsagePresentation.cacheRateBadge(97.89) == "CH97.9%", "Cache badge does not round to one decimal")
+    }
+
+    /// The context reader must take both numbers from the newest `token_count`
+    /// event, use the session's effective window rather than the model catalog's,
+    /// and follow navigation even for idle chats.
+    private static func checkSessionContext() throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory
+            .appendingPathComponent("usageinsight-context-selfcheck-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fileManager.removeItem(at: root) }
+
+        func tokenCountLine(_ input: Int, window: Int) -> String {
+            """
+            {"timestamp":"2026-09-14T02:13:43.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":\(input)},"last_token_usage":{"input_tokens":\(input),"cached_input_tokens":\(input - 800)},"model_context_window":\(window)}}}
+            """
+        }
+
+        var calendar = Calendar(identifier: .gregorian)
+        let timeZone = TimeZone(identifier: "UTC") ?? .current
+        calendar.timeZone = timeZone
+        let now = Date()
+
+        func write(_ lines: [String], dayOffset: Int, name: String, modified: Date) throws -> URL {
+            let day = calendar.date(byAdding: .day, value: -dayOffset, to: now) ?? now
+            let parts = calendar.dateComponents([.year, .month, .day], from: day)
+            let directory = root
+                .appendingPathComponent("sessions", isDirectory: true)
+                .appendingPathComponent(String(format: "%04d", parts.year ?? 0), isDirectory: true)
+                .appendingPathComponent(String(format: "%02d", parts.month ?? 0), isDirectory: true)
+                .appendingPathComponent(String(format: "%02d", parts.day ?? 0), isDirectory: true)
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            let url = directory.appendingPathComponent(name)
+            try lines.joined(separator: "\n").appending("\n").write(to: url, atomically: true, encoding: .utf8)
+            try fileManager.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
+            return url
+        }
+
+        // Older record first: the reader must return the newest one. The leading
+        // fragment imitates a file whose start was cut off by the tail read.
+        let newer = try write(
+            [
+                "{\"timestamp\":\"2026-09-14T02:00:00.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",",
+                tokenCountLine(100_000, window: 258_400),
+                tokenCountLine(218_423, window: 258_400)
+            ],
+            dayOffset: 0,
+            name: "rollout-today.jsonl",
+            modified: now
+        )
+        let older = try write(
+            [tokenCountLine(50_760, window: 258_400)],
+            dayOffset: 1,
+            name: "rollout-yesterday.jsonl",
+            modified: now.addingTimeInterval(-120)
+        )
+
+        let context = SessionContextReader().read(newer)
+        guard let context else {
+            throw SelfCheckError.failed("Active session context was not read")
+        }
+        try require(context.promptTokens == 218_423, "Context prompt tokens were \(context.promptTokens), expected the newest record 218423")
+        try require(context.contextWindow == 258_400, "Context window was \(context.contextWindow), expected 258400")
+        guard let percent = context.percent else {
+            throw SelfCheckError.failed("Context percentage was not computed")
+        }
+        try require(abs(percent - 84.529) < 0.01, "Context percentage was \(percent), expected 84.5")
+        try require(context.reachedWarningThreshold(), "84.5% did not reach the warning threshold")
+        try require(UsagePresentation.contextBadge(percent) == "CXT84.5%", "Context badge was \(UsagePresentation.contextBadge(percent))")
+        try require(
+            UsagePresentation.contextDetail(promptTokens: 218_423, contextWindow: 258_400) == "218k / 258k",
+            "Context detail was \(UsagePresentation.contextDetail(promptTokens: 218_423, contextWindow: 258_400))"
+        )
+
+        let log = root.appendingPathComponent("desktop.log")
+        let first = UUID().uuidString, second = UUID().uuidString
+        let files = [first: newer, second: older]
+        var route = DesktopRoute()
+        var logText = ""
+        func select(_ path: String, complete: Bool = true) throws -> Int? {
+            logText += "2026-12-19T00:00:00Z received browser sidebar owner sync conversationId=irrelevant ownerRoutePath=\(path) windowId=1"
+            if complete { logText += "\n" }
+            try logText.write(to: log, atomically: true, encoding: .utf8)
+            route.consume(log)
+            return route.selected.flatMap { files[$0] }.flatMap { SessionContextReader().read($0) }?.promptTokens
+        }
+        try fileManager.setAttributes([.modificationDate: now.addingTimeInterval(-3600)], ofItemAtPath: older.path)
+        let idle = try select("/local/\(second)")
+        try require(idle == 50_760, "Selected idle chat lost to newer background file")
+        let partial = try select("/local/\(first)", complete: false)
+        try require(partial == idle, "Incomplete route changed selection")
+        logText += "\n"
+        try logText.write(to: log, atomically: true, encoding: .utf8)
+        route.consume(log)
+        try require(route.selected == first, "Did not switch back")
+        let unknown = try select("/settings")
+        try require(unknown == nil && route.selected == nil, "Non-chat route retained context")
+
+        try require(SessionContext().percent == nil, "Empty context reported a percentage")
+        try require(UsagePresentation.contextBadge(140) == "CXT100.0%", "Context badge did not clamp high values")
+        try require(UsagePresentation.contextPercentage(-3) == "0.0%", "Context percentage did not clamp low values")
+        try require(!SessionContext(promptTokens: 193_000, contextWindow: 258_400).reachedWarningThreshold(), "74.7% reached the warning threshold")
+        try require(SessionContext(promptTokens: 193_800, contextWindow: 258_400).reachedWarningThreshold(), "75.0% did not reach the warning threshold")
+        try require(UsagePresentation.tokenCount(950) == "950", "Small token counts are formatted incorrectly")
+        try require(UsagePresentation.tokenCount(1_500_000) == "1.50M", "Large token counts are formatted incorrectly")
+    }
+
+    private static func requireDate(_ text: String) throws -> Date {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        guard let date = formatter.date(from: text) else {
+            throw SelfCheckError.failed("Could not parse test date \(text)")
+        }
+        return date
     }
 }

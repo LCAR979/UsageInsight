@@ -18,7 +18,39 @@ Since OpenAI restored separate **5-hour and weekly** quotas, a two-window plan s
 89 | 98 · Sep 1 23:23
 ```
 
-The left number (`89`) is the 5-hour window's remaining amount, the right number (`98`) is the weekly window's. The date shown is the **weekly window's next reset** by default (since that's what matters for planning); left-click switches between an absolute date and a live countdown, and the right-click **Menu bar reset shows** submenu can point it at the 5-hour window instead. Each number is colored by its own remaining level.
+The left number (`89`) is the 5-hour window's remaining amount, the right number (`98`) is the weekly window's. The date shown is the **weekly window's next reset** by default (since that's what matters for planning); left-click switches between an absolute date and a live countdown, and clicking a quota row in the right-click menu selects its reset. Each number is colored by its own remaining level.
+
+## Cache hit rate and context handoff
+
+Two local-only readings are prefixed to the title.
+
+The day's cumulative prompt-cache hit rate is always shown:
+
+```text
+CH97.9% 89 | 98 · Sep 1 23:23
+```
+
+`CH97.9%` means 97.9% of today's prompt tokens were cache reads, so only the remaining 2.1% were billed as fresh input. It is **cumulative for the local calendar day**, not per-turn: a single turn's rate swings too much to read at a glance. It always shows one decimal, because the difference between a 96% and a 98% day is roughly a factor of two in fresh input tokens. Hover the menu bar to see it spelled out in the tooltip, and `make cache-check` prints the same figure with its token counts.
+
+The selected chat’s context fill appears only once it is worth acting on:
+
+```text
+CH97.9% CXT84.5% 89 | 98 · Sep 1 23:23
+```
+
+`CXT84.5%` is the last request's prompt size over the session's effective context window (218,423 / 258,400 above). Below **75%** the badge is hidden to keep the title short; at **75–85%** it is orange, above **85%** red. That second threshold is not a guess: across 93 recorded compactions in the histories, Codex's automatic history compaction triggered in the 80–90% band (median 85.9%). Past it the session continues from a model-written summary, so anything you still wanted to carry over is already gone — that is the moment to hand off to a new session by hand.
+
+The selected local chat is checked every 0.5 seconds, independently of account refreshes. Right-click for the percentage and token counts, even below the warning threshold. An idle chat keeps its last recorded reading. A dash means the selection or usage record is unavailable. Run `make context-check` to check it from Terminal.
+
+### Agents
+
+Right-click and open **Agents** to see the selected chat’s subagents and their descendants. The menu appears when agents exist. Select an agent to open its Codex thread. Hover for its last file update. Reopen the menu for a fresh snapshot.
+
+Working means recent activity without a later recorded terminal event. After two minutes of silence, the menu shows No recent activity. A quiet agent may still be waiting for a tool or user input. Done, Stopped and Failed reflect recorded events. Unknown means insufficient evidence. This is read-only monitoring.
+
+The desktop log’s latest main-process `ownerRoutePath=/local/<id>` identifies the chat. The read-only `state_5.sqlite` index maps it to its rollout and agent tree. These internal formats may change. With multiple windows, the last reported route may differ from the focused window.
+
+The two prefixes keep the badges from being mistaken for further quota numbers, and they sit before the quota numbers so the rest of the title keeps its layout. The cache badge is omitted when nothing has been recorded yet today, and a failure to read the records only drops a badge — never the usage display.
 
 ## Early-reset announcement monitor
 
@@ -30,12 +62,9 @@ When an early reset is detected the menu-bar title gains an orange ⚠ marker:
 ⚠ 66% · Aug 7 09:30
 ```
 
-Left-click it to see the full details (who announced it, the announced reset time vs your scheduled reset, the announcement text, and aggregator notes) and jump to the original post. The right-click menu shows the same information plus a **Reset Monitor** submenu with:
+Left-click the warning or choose the announcement in the right-click menu to compare times, see the source and open the original post. Hover over **Usage Dashboard** for the plan, last usage update and available reset credits.
 
-- **Monitor reset announcements** — enable/disable the feature
-- **Refresh Announcements Now**
-- **Edit Monitored Accounts…** — change which accounts are watched
-- source health and last update time
+**Settings** has two switches. **Reset countdown** switches between countdown and date. **Monitor reset announcements** toggles checks and shows source health and the last check time on hover. Previously saved account and CLI preferences still apply.
 
 Data sources (all public, no API key, no cookies):
 
@@ -62,37 +91,43 @@ The app talks to the local `codex app-server` process and calls its documented `
 ```bash
 make test
 make live-check
+make cache-check        # print today's cumulative cache hit rate
+make context-check      # print the selected chat’s context fill
 make announcement-check   # fetch & print current reset announcements
 make build
 open "build/UsageInsight.app"
 ```
 
-`make live-check` prints the current percentage, window, reset date, and countdown through the same Codex connection used by the app. `make announcement-check` prints the latest reset announcements the monitor would surface. The generated app is ad-hoc signed and lives at `build/UsageInsight.app`. Drag it to `/Applications` if you want to keep it there.
+`make live-check` prints the current percentage, window, reset date, and countdown through the same Codex connection used by the app. `make cache-check` prints today's cache hit rate with its prompt and cache-read token counts, and `make context-check` prints the selected chat’s context fill. `make announcement-check` prints the latest reset announcements the monitor would surface. The generated app is ad-hoc signed and lives at `build/UsageInsight.app`. Drag it to `/Applications` if you want to keep it there.
 
-For development, open `Package.swift` in Xcode or use Swift Package Manager from Terminal. `make test` runs a dependency-free self-check for response decoding, menu-bar date/countdown formatting, and the announcement-detection logic, so full Xcode is not required.
+For development, open `Package.swift` in Xcode or use Swift Package Manager from Terminal. `make test` runs a dependency-free self-check for response decoding, menu-bar date/countdown formatting, the cache-record parser, the context reader, and the announcement-detection logic, so full Xcode is not required.
+
+## Local record data sources
+
+The cache hit rate and the context fill are the two figures that do **not** come from the Codex app-server: its protocol reports cached tokens only per running thread, never per day or per account, so those readings come from the local rollout files under `~/.codex/sessions` (and `archived_sessions`) instead. Those directories are named by local date while records carry UTC timestamps, so day windows are taken from the parsed timestamps, and the previous day's directory is scanned too for sessions that ran past midnight. Both rollout shapes Codex has written are parsed (`token_usage_record` and the older `event_msg`/`token_count`), including collapsing the duplicate UI event that newer CLIs write alongside each durable record. The context reader reads only the tail of the selected rollout, because the last `token_count` event already carries the current numbers. Session records stay on this Mac.
 
 ## Behavior
 
-- Refreshes usage on launch and every five minutes; checks reset announcements on launch and every ten minutes.
+- Refreshes usage and the cache hit rate on launch and every 30 seconds; checks reset announcements on launch and every ten minutes.
 - Updates a visible countdown every 30 seconds.
+- Prefixes the title with the current day's cumulative cache hit rate (see above) whenever local records have data for it.
+- Adds the selected chat’s context fill once it passes 75% of the window (see above).
 - Shows remaining capacity per quota window in green at 50% or more, orange at 20–49%, and red below 20% (each window is colored independently).
-- With two quotas (e.g. a 5-hour window plus a 7-day weekly window) the menu bar shows **both** remaining percentages with their duration labels; the reset shown is the focused window's, chosen under **Menu bar reset shows** in the right-click menu, and left-click toggles between the reset date and countdown.
+- With two quotas (e.g. a 5-hour window plus a 7-day weekly window) the menu bar shows **both** remaining percentages as numbers; the reset shown is the focused window's, selected by clicking a quota row in the right-click menu, and left-click toggles between the reset date and countdown.
 - When an early reset is announced, the title shows an orange ⚠ marker and **left-click shows the announcement details instead of toggling the reset display** (use the right-click menu to toggle).
 - Remembers whether you prefer reset date or countdown.
 - Finds Codex from `CODEX_PATH`, your shell `PATH`, common install locations, and nvm installations.
-- Lets you locate the Codex executable manually from the right-click menu.
 - Shows all returned primary and secondary limit windows in the right-click menu.
-- The **Reset Monitor** right-click submenu shows the monitor's on/off state, a manual refresh, editable watched accounts, the last update time, and source health (a failing source is reported there and never hides usage data).
 
 ## Troubleshooting
 
 If the title shows `GPT !`, right-click it to see the error.
 
-- **Codex CLI was not found:** choose **Locate Codex CLI…**, or install Codex and reopen the app.
+- **Codex CLI was not found:** install Codex and sign in. UsageInsight retries every 30 seconds.
 - **No ChatGPT usage window is available:** run `codex login` and sign in with ChatGPT. API-key-only sessions do not expose a ChatGPT plan allowance.
 - **The response format changed:** update Codex first, then rebuild this app.
-- **The Reset Monitor submenu lists a source error:** the announcement sources are best-effort and independent — a single failing source is normal (e.g., a mirror account being rate-limited). Check **Refresh Announcements Now** and the source health line; usage display is never affected.
-- **The ⚠ marker won't disappear:** the monitor keeps flagging a fresh early-reset announcement for up to 4 days. Once the quota actually resets, your usage window refreshes; you can also turn the monitor off in **Reset Monitor** → **Monitor reset announcements**.
+- **The monitor tooltip lists a source error:** the announcement sources are best-effort and independent — a single failing source is normal (e.g., a mirror account being rate-limited). The monitor retries automatically every ten minutes.
+- **The ⚠ marker won't disappear:** the monitor keeps flagging a fresh early-reset announcement for up to 4 days. Once the quota actually resets, your usage window refreshes; you can also turn the monitor off in **Settings** → **Monitor reset announcements**.
 
 ## Data-source note
 

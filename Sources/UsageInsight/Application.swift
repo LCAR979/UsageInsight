@@ -41,6 +41,33 @@ enum UsageInsightApplication {
             return
         }
 
+        if CommandLine.arguments.contains("--print-context") {
+            if let context = await SelectionMonitor().sample(pid: SelectionMonitor.desktopPID)?.context, let percent = context.percent {
+                print("Selected chat context: \(UsagePresentation.contextPercentage(percent))")
+                print("  Prompt tokens: \(context.promptTokens)")
+                print("  Context window: \(context.contextWindow)")
+                print("  Last activity: \(UsagePresentation.detailedReset(context.updatedAt))")
+                if context.reachedWarningThreshold() {
+                    print("  Near auto-compaction — consider handing off to a new session.")
+                }
+            } else {
+                print("No context available for the selected Codex chat.")
+            }
+            return
+        }
+
+        if CommandLine.arguments.contains("--print-cache-rate") {
+            let rate = CacheHitRateReader().today()
+            if let percent = rate.percent {
+                print("Cache hit rate today: \(UsagePresentation.cacheRatePercentage(percent))")
+                print("  Prompt tokens: \(rate.promptTokens)")
+                print("  Cached reads: \(rate.cachedTokens)")
+            } else {
+                print("No cache activity recorded today yet.")
+            }
+            return
+        }
+
         if CommandLine.arguments.contains("--check-announcements") {
             let monitor = ResetAnnouncementMonitor()
             let result = await monitor.fetchAnnouncements()

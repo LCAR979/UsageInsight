@@ -1,123 +1,63 @@
-import Foundation
-
-enum ResetDisplayMode: String, CaseIterable {
-    case date
-    case countdown
-
-    var toggled: ResetDisplayMode {
-        self == .date ? .countdown : .date
-    }
-}
+import AppKit
 
 struct UsagePresentation {
     static func menuBarTitle(
-        for window: RateLimitWindow,
-        mode: ResetDisplayMode,
-        now: Date = Date(),
-        locale: Locale = .current,
-        timeZone: TimeZone = .current
-    ) -> String {
-        let prefix = remainingPercentage(for: window.usedPercent)
-        guard window.resetDate != nil else {
-            return prefix
+        windows: [RateLimitWindow], context: SessionContext?, earlyReset: Bool, stale: Bool = false
+    ) -> NSAttributedString {
+        let title = NSMutableAttributedString()
+        let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .medium)
+        func append(_ text: String, color: NSColor) {
+            let separator = title.length == 0 ? "" : " "
+            title.append(NSAttributedString(string: separator + text, attributes: [
+                .font: font, .foregroundColor: color
+            ]))
         }
-        return "\(prefix) · \(resetText(for: window, mode: mode, now: now, locale: locale, timeZone: timeZone))"
+
+        if earlyReset { append("⚠", color: .systemOrange) }
+        if let context, context.reachedWarningThreshold(), let percent = context.percent {
+            append("\(Int(min(percent, 100).rounded()))%",
+                   color: contextColor(percent))
+        }
+        for window in windows {
+            let remaining = remainingPercent(for: window.usedPercent)
+            append("\(Int(remaining.rounded()))%", color: quotaColor(remaining, stale: stale))
+        }
+        return title
     }
 
-    /// Menu-bar title for the (now common) two-quota situation — e.g. a 5-hour
-    /// window plus a 7-day weekly window. Renders the two remaining amounts as
-    /// plain numbers `x | Y` (per `menuBarNumber`), then the reset of the
-    /// `resetWindow` (defaults to the first window).
-    static func menuBarTitle(
-        windows: [RateLimitWindow],
-        mode: ResetDisplayMode,
-        resetWindow: RateLimitWindow? = nil,
-        now: Date = Date(),
-        locale: Locale = .current,
-        timeZone: TimeZone = .current
-    ) -> String {
-        menuBarTitleParts(
-            windows: windows,
-            mode: mode,
-            resetWindow: resetWindow,
-            now: now,
-            locale: locale,
-            timeZone: timeZone
-        ).title
+    static func agentMenuName(_ name: String, font: NSFont) -> String {
+        let line = name.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let attributes: [NSAttributedString.Key: Any] = [.font: font]
+        guard line.size(withAttributes: attributes).width > 134 else { return line }
+        var prefix = ""
+        for character in line {
+            let next = prefix + String(character)
+            if (next + "…").size(withAttributes: attributes).width > 134 { break }
+            prefix = next
+        }
+        return prefix + "…"
     }
 
-    /// The menu-bar title together with the exact `NSRange` of each window's
-    /// number inside it. Callers use the ranges to color each number precisely
-    /// — substring re-searching is ambiguous when one number is a prefix of
-    /// another (e.g. a trailing `10` would otherwise match inside a leading
-    /// `100`, miscoloring the last digit of `100`).
-    static func menuBarTitleParts(
-        windows: [RateLimitWindow],
-        mode: ResetDisplayMode,
-        resetWindow: RateLimitWindow? = nil,
-        now: Date = Date(),
-        locale: Locale = .current,
-        timeZone: TimeZone = .current
-    ) -> (title: String, numberRanges: [NSRange]) {
-        guard windows.count > 1 else {
-            let window = windows.first ?? RateLimitWindow(usedPercent: 0, windowDurationMins: nil, resetsAt: nil)
-            let title = menuBarTitle(
-                for: window,
-                mode: mode,
-                now: now,
-                locale: locale,
-                timeZone: timeZone
-            )
-            // In the single-window case the number is the leading integer of
-            // the `remainingPercentage` prefix, so it always starts at index 0.
-            // Derive the length from the actually rendered prefix instead of
-            // `menuBarNumber`: rounding can gain a digit (e.g. 9.5 → "10"),
-            // which would otherwise color the decimal point of "9.5%".
-            let prefix = remainingPercentage(for: window.usedPercent)
-            let digitCount = prefix.prefix(while: { $0.isASCII && $0.isNumber }).utf16.count
-            return (title, [NSRange(location: 0, length: digitCount)])
+    static func quotaColor(_ remaining: Double, stale: Bool = false) -> NSColor {
+        if stale { return .systemGray }
+        switch remaining {
+        case 50...: return .systemGreen
+        case 20...: return .systemOrange
+        default: return .systemRed
         }
-
-        let numberParts = windows.map { menuBarNumber(for: $0) }
-        let joined = numberParts.joined(separator: " | ")
-        let countdownPart = resetText(for: resetWindow ?? windows[0], mode: mode, now: now, locale: locale, timeZone: timeZone)
-        let title = countdownPart.isEmpty ? joined : "\(joined) · \(countdownPart)"
-
-        // Walk the layout `number | number` to record each number's exact range.
-        var ranges: [NSRange] = []
-        var location = 0
-        for (index, part) in numberParts.enumerated() {
-            ranges.append(NSRange(location: location, length: (part as NSString).length))
-            if index < numberParts.count - 1 {
-                location += (part as NSString).length + " | ".count
-            }
-        }
-        return (title, ranges)
     }
 
-    /// The integer remaining amount a window renders as in the menu bar, e.g.
-    /// `89` for 11% used. Matches `menuBarTitle(windows:...)` so callers can
-    /// color the same substrings they display.
-    static func menuBarNumber(for window: RateLimitWindow) -> String {
-        "\(Int(remainingPercent(for: window.usedPercent).rounded()))"
+    static func contextColor(_ percent: Double) -> NSColor {
+        switch percent {
+        case SessionContext.criticalPercent...: return .systemRed
+        case SessionContext.warningPercent...: return .systemOrange
+        default: return .systemBlue
+        }
     }
 
-    static func resetText(
-        for window: RateLimitWindow,
-        mode: ResetDisplayMode,
-        now: Date = Date(),
-        locale: Locale = .current,
-        timeZone: TimeZone = .current
-    ) -> String {
-        guard let resetDate = window.resetDate else {
-            return ""
-        }
-        switch mode {
-        case .date:
-            return absoluteReset(resetDate, locale: locale, timeZone: timeZone)
-        case .countdown:
-            return countdown(to: resetDate, now: now)
-        }
+    static func resetDetails(for window: RateLimitWindow, now: Date = Date()) -> [(String, String)] {
+        guard let reset = window.resetDate else { return [] }
+        return [("Resets", absoluteReset(reset)), ("Time left", countdown(to: reset, now: now))]
     }
 
     static func windowLabel(minutes: Int?) -> String {
@@ -141,22 +81,8 @@ struct UsagePresentation {
         return String(format: "%.1f%%", clamped)
     }
 
-    /// Compact menu-bar badge for the day's cumulative cache hit rate, e.g. `CH97.9%`.
-    /// The `CH` prefix keeps it distinct from the context badge (`CXT…`) and from
-    /// the bare quota numbers next to them.
-    static func cacheRateBadge(_ percent: Double) -> String {
-        "CH\(cacheRatePercentage(percent))"
-    }
-
-    /// Always one decimal: a rounded integer hides the difference between a 96%
-    /// and a 98% day, and those differ tenfold in fresh input tokens.
     static func cacheRatePercentage(_ percent: Double) -> String {
         String(format: "%.1f%%", min(max(percent, 0), 100))
-    }
-
-    /// Compact menu-bar badge for the active session's context fill.
-    static func contextBadge(_ percent: Double) -> String {
-        "\(SessionContext.badgePrefix)\(contextPercentage(percent))"
     }
 
     static func contextPercentage(_ percent: Double) -> String {

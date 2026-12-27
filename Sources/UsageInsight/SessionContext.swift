@@ -8,9 +8,6 @@ import Foundation
 /// (`info.model_context_window`). The latter is smaller than the model catalog's
 /// window — Codex reserves headroom — so it is the only correct denominator.
 struct SessionContext: Equatable, Sendable {
-    /// Menu-bar marker prefix, kept distinct from the cache badge's `CH`.
-    static let badgePrefix = "CXT"
-
     /// When the marker starts appearing in the title.
     static let warningPercent: Double = 75
 

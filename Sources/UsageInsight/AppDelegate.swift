@@ -2,8 +2,6 @@ import AppKit
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private static let displayModeKey = "resetDisplayMode"
-    private static let resetFocusKey = "menuBarResetWindowIndex"
     private static let refreshInterval: TimeInterval = 30
     private static let monitorEnabledKey = "resetMonitorEnabled"
     private static let monitorAccountsKey = "resetMonitorAccounts"
@@ -20,23 +18,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var selectedChat: SelectedChat?
     private var sessionContext: SessionContext? { selectedChat?.context }
     private var selectionTask: Task<Void, Never>?
-    private var displayMode: ResetDisplayMode
     private var latestError: Error?
     private var isRefreshing = false
     private var refreshTimer: Timer?
-    private var displayTimer: Timer?
 
     private var announcement: ResetAnnouncement?
     private var announcementLevel: ResetAlertLevel = .none
     private var monitorTimer: Timer?
     private var isCheckingAnnouncements = false
-
-    override init() {
-        displayMode = ResetDisplayMode(
-            rawValue: UserDefaults.standard.string(forKey: Self.displayModeKey) ?? ""
-        ) ?? .date
-        super.init()
-    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         configureStatusItem()
@@ -60,7 +49,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         selectionTask?.cancel()
         refreshTimer?.invalidate()
-        displayTimer?.invalidate()
         monitorTimer?.invalidate()
     }
 
@@ -69,10 +57,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         button.image = nil
         button.font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .medium)
-        setStatusTitle("GPT …")
+        button.title = "…"
         button.toolTip = "Loading ChatGPT usage…"
         button.target = self
-        button.action = #selector(statusItemPressed(_:))
+        button.action = #selector(showContextMenu(_:))
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
     }
 
@@ -84,36 +72,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             userInfo: nil,
             repeats: true
         )
-        displayTimer = Timer.scheduledTimer(
-            timeInterval: 30,
-            target: self,
-            selector: #selector(updateDisplayTimerFired),
-            userInfo: nil,
-            repeats: true
-        )
-    }
-
-    @objc private func statusItemPressed(_ sender: NSStatusBarButton) {
-        if NSApp.currentEvent?.type == .rightMouseUp {
-            showContextMenu(relativeTo: sender)
-            return
-        }
-        if announcementLevel == .early {
-            showAnnouncementDetails()
-            return
-        }
-        toggleDisplayMode()
-    }
-
-    @objc private func updateDisplayTimerFired() {
-        updateStatusItem()
     }
 
     @objc private func refreshUsage() {
         guard !isRefreshing else { return }
         isRefreshing = true
         if snapshot == nil {
-            setStatusTitle("GPT …")
+            statusItem.button?.title = "…"
         }
 
         Task { [weak self] in
@@ -132,151 +97,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func toggleDisplayMode() {
-        displayMode = displayMode.toggled
-        defaults.set(displayMode.rawValue, forKey: Self.displayModeKey)
-        updateStatusItem()
-    }
-
     private func updateStatusItem() {
         guard let button = statusItem.button else { return }
 
         guard let snapshot else {
-            setStatusTitle(latestError == nil ? "GPT …" : "GPT !")
+            button.title = latestError == nil ? "…" : "!"
             button.toolTip = latestError?.localizedDescription ?? "ChatGPT usage is unavailable."
             return
         }
 
         let windows = snapshot.allWindows
         guard !windows.isEmpty else {
-            setStatusTitle("GPT !")
+            button.title = "!"
             button.toolTip = latestError?.localizedDescription ?? "ChatGPT usage is unavailable."
             return
         }
 
-        let focusedIndex = effectiveResetFocusIndex(windowCount: windows.count)
-        let focusedWindow = windows[focusedIndex]
-        let parts = UsagePresentation.menuBarTitleParts(
-            windows: windows,
-            mode: displayMode,
-            resetWindow: focusedWindow
+        button.attributedTitle = UsagePresentation.menuBarTitle(
+            windows: windows, context: sessionContext, earlyReset: announcementLevel == .early, stale: latestError != nil
         )
-        let baseTitle = parts.title
-        // Leading markers keep the quota numbers first, so their highlight ranges
-        // stay at a fixed offset from the start of the title. The context badge is
-        // only added once the session is close enough to compaction to act on.
-        var titlePrefix = announcementLevel == .early ? "⚠ " : ""
-        if let percent = cacheHitRate?.percent {
-            titlePrefix += "\(UsagePresentation.cacheRateBadge(percent)) "
-        }
-        let prefixLength = (titlePrefix as NSString).length
-        var contextRange: NSRange?
-        if let context = sessionContext, let percent = context.percent, context.reachedWarningThreshold() {
-            let badge = "\(UsagePresentation.contextBadge(percent)) "
-            contextRange = NSRange(location: prefixLength, length: (badge as NSString).length - 1)
-            titlePrefix += badge
-        }
-        let title = titlePrefix + baseTitle
-
-        // The markers prepend text, so exact ranges shift right by that amount.
-        let offset = (title as NSString).length - (baseTitle as NSString).length
-        var colorings: [(NSRange, NSColor)] = parts.numberRanges.enumerated().map { index, range in
-            let color = usageColor(for: UsagePresentation.remainingPercent(for: windows[index].usedPercent))
-            return (NSRange(location: range.location + offset, length: range.length), color)
-        }
-        if let contextRange, let percent = sessionContext?.percent {
-            colorings.append((contextRange, contextColor(for: percent)))
-        }
-        setStatusTitle(title, colorings: colorings, alertLevel: announcementLevel)
 
         var details = windows.map { window in
             let label = UsagePresentation.windowLabel(minutes: window.windowDurationMins)
             let left = UsagePresentation.remainingPercentage(for: window.usedPercent)
-            return "\(label)   \(left) left   \(UsagePresentation.resetText(for: window, mode: displayMode.toggled))"
+            let reset = UsagePresentation.resetDetails(for: window).map { $0.1 }
+            return (["\(label)   \(left) left"] + reset).joined(separator: "   ")
         }
         if let percent = cacheHitRate?.percent {
             details.append("Cache today   \(UsagePresentation.cacheRatePercentage(percent))")
         }
         details.append("Context   " + (sessionContext?.percent.map { UsagePresentation.contextPercentage($0) } ?? "—"))
-        if announcementLevel == .early { details.append("Click for early reset details") }
+        var account = [snapshot.bucket.planType?.capitalized, "Updated \(timeOnly(snapshot.fetchedAt))"].compactMap { $0 }
+        if let count = snapshot.availableResetCredits, count > 0 { account.append("Reset credits: \(count)") }
+        details.append(account.joined(separator: " · "))
+        if let latestError { details.append(latestError.localizedDescription) }
+        if announcementLevel == .early { details.append("Early reset details in menu") }
         button.toolTip = details.joined(separator: "\n")
     }
 
-    /// Context warns earlier than the quota colors do: compaction was measured to
-    /// start around 85% of the window, so 75% is where it becomes worth acting on.
-    private func contextColor(for percent: Double) -> NSColor {
-        percent >= SessionContext.criticalPercent ? .systemRed : .systemOrange
-    }
-
-    private func clamp(_ value: Int, to bound: Int) -> Int {
-        min(max(value, 0), bound)
-    }
-
-    private func setStatusTitle(
-        _ title: String,
-        colorings: [(NSRange, NSColor)] = [],
-        alertLevel: ResetAlertLevel = .none
-    ) {
-        guard let button = statusItem.button else { return }
-
-        let attributedTitle = NSMutableAttributedString(
-            string: title,
-            attributes: [
-                .font: NSFont.monospacedDigitSystemFont(
-                    ofSize: NSFont.systemFontSize,
-                    weight: .medium
-                ),
-                .foregroundColor: NSColor.labelColor
-            ]
-        )
-
-        for (range, color) in colorings where range.length > 0 {
-            attributedTitle.addAttribute(
-                .foregroundColor,
-                value: color,
-                range: range
-            )
-        }
-
-        if alertLevel == .early {
-            let markerRange = (title as NSString).range(of: "⚠")
-            if markerRange.location != NSNotFound {
-                attributedTitle.addAttribute(
-                    .foregroundColor,
-                    value: NSColor.systemOrange,
-                    range: markerRange
-                )
-            }
-        }
-
-        button.attributedTitle = attributedTitle
-    }
-
-    /// Index of the window whose reset is shown in the menu bar. Defaults to the
-    /// **weekly/longest** window for plans with more than one quota, because the
-    /// next-week reset is what's most relevant for planning. An explicit choice
-    /// via the right-click menu is remembered.
-    private func effectiveResetFocusIndex(windowCount: Int) -> Int {
-        guard windowCount > 0 else { return 0 }
-        if let stored = defaults.object(forKey: Self.resetFocusKey) as? Int,
-           stored >= 0, stored < windowCount {
-            return stored
-        }
-        return windowCount - 1
-    }
-
-    private func usageColor(for remainingPercent: Double) -> NSColor {
-        switch remainingPercent {
-        case 50...:
-            return .systemGreen
-        case 20...:
-            return .systemOrange
-        default:
-            return .systemRed
-        }
-    }
-
-    private func showContextMenu(relativeTo button: NSStatusBarButton) {
+    @objc private func showContextMenu(_ button: NSStatusBarButton) {
         let menu = buildContextMenu()
         menu.popUp(
             positioning: nil,
@@ -288,76 +147,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func buildContextMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
-        let dashboard = actionItem("Usage Dashboard", action: #selector(openUsageDashboard))
-
         if let snapshot {
-            let windows = snapshot.allWindows
-            let focus = effectiveResetFocusIndex(windowCount: windows.count)
-            for (index, window) in windows.enumerated() {
-                let label = UsagePresentation.windowLabel(minutes: window.windowDurationMins)
+            for window in snapshot.allWindows {
+                let label = window.windowDurationMins == 10_080
+                    ? "Weekly" : UsagePresentation.windowLabel(minutes: window.windowDurationMins)
                 let left = UsagePresentation.remainingPercentage(for: window.usedPercent)
-                let reset = UsagePresentation.resetText(for: window, mode: displayMode)
-                let title = "\(label)    \(left) left" + (reset.isEmpty ? "" : "    ·    Reset \(reset)")
-                let row = actionItem(title, action: #selector(setResetFocus(_:)))
-                row.state = index == focus ? .on : .off
-                row.toolTip = "Show this reset in the menu bar"
-                row.tag = index
-                menu.addItem(row)
+                let remaining = UsagePresentation.remainingPercent(for: window.usedPercent)
+                menu.addItem(summaryItem(
+                    label, "\(left) left", color: UsagePresentation.quotaColor(remaining, stale: latestError != nil),
+                    details: UsagePresentation.resetDetails(for: window)
+                ))
             }
-            var details = [snapshot.bucket.planType?.capitalized, "Updated \(timeOnly(snapshot.fetchedAt))"].compactMap { $0 }
-            if let count = snapshot.availableResetCredits, count > 0 { details.append("Reset credits: \(count)") }
-            dashboard.toolTip = details.joined(separator: " · ")
-        }
-        if let latestError {
-            let error = informationalItem(snapshot == nil ? "Usage unavailable" : "Showing last known usage")
-            error.toolTip = latestError.localizedDescription
-            menu.addItem(error)
-        } else if snapshot == nil {
-            menu.addItem(informationalItem("Loading usage…"))
+        } else {
+            menu.addItem(summaryItem("Usage", latestError == nil ? "…" : "Unavailable", color: .secondaryLabelColor))
         }
 
         menu.addItem(.separator())
-        if let context = sessionContext, let percent = context.percent {
-            let detail = UsagePresentation.contextDetail(promptTokens: context.promptTokens, contextWindow: context.contextWindow)
-            menu.addItem(informationalItem("Context    \(UsagePresentation.contextPercentage(percent))    ·    \(detail)"))
-        } else {
-            menu.addItem(informationalItem("Context    —"))
+        let percent = sessionContext?.percent
+        var tokens: [(String, String)] = []
+        if let context = sessionContext, context.contextWindow > 0 {
+            tokens.append(("Tokens", UsagePresentation.contextDetail(promptTokens: context.promptTokens, contextWindow: context.contextWindow)))
         }
+        menu.addItem(summaryItem(
+            "Context", percent.map(UsagePresentation.contextPercentage) ?? "—",
+            color: percent.map(UsagePresentation.contextColor) ?? .secondaryLabelColor, details: tokens
+        ))
+        let cache = cacheHitRate?.percent.map(UsagePresentation.cacheRatePercentage) ?? "—"
+        menu.addItem(summaryItem("Cache hit today", cache))
         if let agents = selectedChat?.agents, !agents.isEmpty {
             let count = agents.filter { $0.state == .working }.count
-            let item = NSMenuItem(title: "Agents    \(count) working · \(agents.count) total", action: nil, keyEquivalent: "")
+            let item = NSMenuItem(title: "Agents (\(count)/\(agents.count) working)", action: nil, keyEquivalent: "")
             let list = NSMenu()
             for agent in agents {
-                let row = actionItem("\(agent.name.prefix(38))    ·    \(agent.state.rawValue)", action: #selector(openAgent(_:)))
+                let name = UsagePresentation.agentMenuName(agent.name, font: list.font)
+                let row = actionItem("\(name) · \(agent.state.rawValue)", action: #selector(openAgent(_:)))
                 row.representedObject = agent.id
-                row.toolTip = agent.updated.map { "Last activity: \(UsagePresentation.detailedReset($0))" }
+                let activity = agent.updated.map { "Last activity: \(UsagePresentation.detailedReset($0))" }
+                row.toolTip = [agent.name, activity].compactMap { $0 }.joined(separator: "\n")
                 list.addItem(row)
             }
             item.submenu = list
             menu.addItem(item)
         }
+        menu.addItem(.separator())
         if announcementLevel != .none, announcement?.newestResetPost != nil {
-            let text = announcementLevel == .early ? "⚠ Early reset…" : "Reset announcement…"
+            let text = announcementLevel == .early ? "Early reset…" : "Reset announcement…"
             menu.addItem(actionItem(text, action: #selector(showAnnouncementDetails)))
         }
-
-        menu.addItem(.separator())
-        menu.addItem(dashboard)
-        let settings = NSMenu()
-        settings.autoenablesItems = false
-        let countdown = actionItem("Reset countdown", action: #selector(toggleDisplayModeFromMenu))
-        countdown.state = displayMode == .countdown ? .on : .off
-        settings.addItem(countdown)
-        let monitor = actionItem("Monitor reset announcements", action: #selector(toggleMonitorEnabled))
+        let monitor = actionItem("Monitor resets", action: #selector(toggleMonitorEnabled))
+        // Keep AppKit from collapsing the state column when the only toggle is off.
+        monitor.offStateImage = NSImage(size: NSSize(width: 13, height: 13))
         monitor.state = monitorEnabled ? .on : .off
         if monitorEnabled, let announcement {
             let status = announcement.sourceErrors.isEmpty ? "All sources healthy" : announcement.sourceErrors.joined(separator: "\n")
             monitor.toolTip = "Updated \(timeOnly(announcement.fetchedAt))\n\(status)"
         }
-        settings.addItem(monitor)
-        let options = NSMenuItem(title: "Settings", action: nil, keyEquivalent: "")
-        options.submenu = settings
-        menu.addItem(options)
+        menu.addItem(monitor)
+        menu.addItem(.separator())
         menu.addItem(actionItem("Quit", action: #selector(quitApplication)))
         return menu
     }
@@ -366,6 +212,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let id = sender.representedObject as? String, UUID(uuidString: id) != nil,
               let url = URL(string: "codex://threads/\(id)") else { return }
         NSWorkspace.shared.open(url)
+    }
+
+    private func summaryItem(
+        _ label: String, _ value: String, color: NSColor = .labelColor, details: [(String, String)] = []
+    ) -> NSMenuItem {
+        let rows = [(label, value)] + details
+        let item = informationalItem("")
+        item.setAccessibilityLabel(rows.map { "\($0) \($1)" }.joined(separator: ", "))
+        let grid = NSGridView(views: rows.enumerated().map { index, row in
+            let key = NSTextField(labelWithString: row.0)
+            let reading = NSTextField(labelWithString: row.1)
+            let size = index == 0 ? NSFont.systemFontSize : NSFont.smallSystemFontSize
+            key.font = .systemFont(ofSize: size)
+            reading.font = .monospacedDigitSystemFont(ofSize: size, weight: index == 0 ? .medium : .regular)
+            if index == 0 {
+                reading.textColor = NSColor(name: nil) { appearance in
+                    if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                        return color.blended(withFraction: 0.16, of: .white) ?? color
+                    }
+                    return color.blended(withFraction: 0.44, of: .black) ?? color
+                }
+            } else {
+                key.textColor = .secondaryLabelColor
+                reading.textColor = .secondaryLabelColor
+            }
+            reading.alignment = .right
+            return [key, reading]
+        })
+        grid.columnSpacing = 12
+        grid.rowSpacing = 2
+        grid.rowAlignment = .firstBaseline
+        // Match the native menu title inset, including the checkmark column.
+        grid.column(at: 0).leadingPadding = 24
+        grid.column(at: 1).trailingPadding = 16
+        grid.column(at: 1).xPlacement = .trailing
+        grid.row(at: 0).topPadding = 4
+        grid.row(at: rows.count - 1).bottomPadding = 4
+        let size = grid.fittingSize
+        grid.setFrameSize(NSSize(width: max(198, ceil(size.width)), height: ceil(size.height)))
+        item.view = grid
+        return item
     }
 
     private func informationalItem(_ title: String) -> NSMenuItem {
@@ -386,23 +273,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         formatter.timeStyle = .short
         formatter.dateStyle = .none
         return formatter.string(from: date)
-    }
-
-    @objc private func setResetFocus(_ sender: NSMenuItem) {
-        guard let snapshot, sender.tag >= 0, sender.tag < snapshot.allWindows.count else {
-            return
-        }
-        defaults.set(sender.tag, forKey: Self.resetFocusKey)
-        updateStatusItem()
-    }
-
-    @objc private func toggleDisplayModeFromMenu() {
-        toggleDisplayMode()
-    }
-
-    @objc private func openUsageDashboard() {
-        guard let url = URL(string: "https://chatgpt.com/codex/settings/usage") else { return }
-        NSWorkspace.shared.open(url)
     }
 
     // MARK: - Reset announcement monitor

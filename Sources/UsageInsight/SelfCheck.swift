@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import SQLite3
 
 enum SelfCheckError: LocalizedError {
@@ -112,115 +112,40 @@ enum SelfCheck {
             windowDurationMins: 10_080,
             resetsAt: reset.timeIntervalSince1970
         )
-        let countdownTitle = UsagePresentation.menuBarTitle(
-            for: window,
-            mode: .countdown,
-            now: now,
-            locale: Locale(identifier: "en_US_POSIX"),
-            timeZone: TimeZone(secondsFromGMT: 0)!
-        )
-        let dateTitle = UsagePresentation.menuBarTitle(
-            for: window,
-            mode: .date,
-            now: now,
-            locale: Locale(identifier: "en_US_POSIX"),
-            timeZone: TimeZone(secondsFromGMT: 0)!
-        )
+        let details = UsagePresentation.resetDetails(for: window, now: now)
+        try require(details.map { $0.1 } == [UsagePresentation.absoluteReset(reset), "2d 6h"], "Expected reset date and countdown together")
+        try require(UsagePresentation.countdown(to: now, now: now) == "now", "Expired countdown")
+        try require(UsagePresentation.countdown(to: now.addingTimeInterval(3900), now: now) == "1h 5m", "Short countdown")
+        try require(UsagePresentation.contextColor(74) == .systemBlue, "Normal context color")
+        try require(UsagePresentation.quotaColor(20) == .systemOrange, "Low quota color")
 
-        try require(countdownTitle == "68% · 2d 6h", "Countdown title is incorrect")
-        try require(dateTitle.hasPrefix("68% · "), "Date title is incorrect")
-        try require(dateTitle != countdownTitle, "Click modes should produce different titles")
+        let font = NSFont.menuFont(ofSize: 0)
+        let longName = UsagePresentation.agentMenuName(String(repeating: "测试", count: 30), font: font)
+        try require(longName.hasSuffix("…") && longName.size(withAttributes: [.font: font]).width <= 134,
+                    "Long agent name exceeds the menu budget")
+        try require(UsagePresentation.agentMenuName("Agent\nOne", font: font) == "Agent One", "Agent name spans multiple lines")
 
-        // Two-quota menu-bar title (5h window + 7d weekly window).
-        let fiveHour = RateLimitWindow(usedPercent: 11, windowDurationMins: 300, resetsAt: now.addingTimeInterval(4 * 3600).timeIntervalSince1970)
-        let weekly = RateLimitWindow(usedPercent: 2, windowDurationMins: 10_080, resetsAt: reset.timeIntervalSince1970)
-        let dualCountdown = UsagePresentation.menuBarTitle(
-            windows: [fiveHour, weekly],
-            mode: .countdown,
-            now: now,
-            locale: Locale(identifier: "en_US_POSIX"),
-            timeZone: TimeZone(secondsFromGMT: 0)!
-        )
-        let dualDate = UsagePresentation.menuBarTitle(
-            windows: [fiveHour, weekly],
-            mode: .date,
-            resetWindow: weekly,
-            now: now,
-            locale: Locale(identifier: "en_US_POSIX"),
-            timeZone: TimeZone(secondsFromGMT: 0)!
-        )
-        try require(dualCountdown == "89 | 98 · 4h", "Dual-window countdown title is incorrect: \(dualCountdown)")
-        try require(dualDate.contains("89 | 98"), "Dual-window date title missing both numbers: \(dualDate)")
-        try require(UsagePresentation.menuBarNumber(for: fiveHour) == "89", "Menu-bar number rendering is incorrect")
-        try require(dualDate.hasSuffix(UsagePresentation.absoluteReset(reset, locale: Locale(identifier: "en_US_POSIX"), timeZone: TimeZone(secondsFromGMT: 0)!)), "Dual-window reset target was not honored: \(dualDate)")
-        try require(UsagePresentation.menuBarTitle(windows: [fiveHour], mode: .countdown, now: now) != dualCountdown, "Two-window title should differ from single-window title")
-        try require(dualCountdown.contains(" | "), "Dual-window title should separate numbers with a pipe")
-
-        // Exact number ranges: a trailing "10" must not be located inside a
-        // leading "100" (regression for the miscolored-last-digit bug).
-        let full = RateLimitWindow(usedPercent: 0, windowDurationMins: 300, resetsAt: now.addingTimeInterval(4 * 3600).timeIntervalSince1970)
-        let nearlyUsed = RateLimitWindow(usedPercent: 90, windowDurationMins: 10_080, resetsAt: reset.timeIntervalSince1970)
-        let prefixParts = UsagePresentation.menuBarTitleParts(
-            windows: [full, nearlyUsed],
-            mode: .countdown,
-            now: now,
-            locale: Locale(identifier: "en_US_POSIX"),
-            timeZone: TimeZone(secondsFromGMT: 0)!
-        )
-        try require(prefixParts.title == "100 | 10 · 4h", "Prefix-number title is incorrect: \(prefixParts.title)")
-        try require(prefixParts.numberRanges.count == 2, "Expected exactly two number ranges")
-        if prefixParts.numberRanges.count == 2 {
-            try require(prefixParts.numberRanges[0] == NSRange(location: 0, length: 3), "First range must cover exactly '100': \(prefixParts.numberRanges[0])")
-            try require(prefixParts.numberRanges[1] == NSRange(location: 6, length: 2), "Second range must cover exactly '10', not '10' inside '100': \(prefixParts.numberRanges[1])")
+        let short = RateLimitWindow(usedPercent: 90.5, windowDurationMins: 300, resetsAt: nil)
+        try require(UsagePresentation.resetDetails(for: short).isEmpty, "Unexpected reset with missing date")
+        func title(_ tokens: Int?, windows: [RateLimitWindow], early: Bool = false) -> NSAttributedString {
+            let context = tokens.map { SessionContext(promptTokens: $0, contextWindow: 1000) }
+            return UsagePresentation.menuBarTitle(windows: windows, context: context, earlyReset: early)
         }
-        // Date mode: number ranges must never bleed into the reset date/time
-        // (the date is locale-formatted and full of digits, e.g. "Aug 30 14:00").
-        let dateParts = UsagePresentation.menuBarTitleParts(
-            windows: [full, nearlyUsed],
-            mode: .date,
-            now: now,
-            locale: Locale(identifier: "en_US_POSIX"),
-            timeZone: TimeZone(secondsFromGMT: 0)!
-        )
-        let separator = (dateParts.title as NSString).range(of: " · ")
-        try require(separator.location != NSNotFound, "Date-mode title missing ' · ' separator: \(dateParts.title)")
-        for range in dateParts.numberRanges {
-            try require(range.location + range.length <= separator.location,
-                        "Number range bleeds into reset date/time: \(range) in \(dateParts.title)")
+        func color(_ text: NSAttributedString, _ offset: Int) -> NSColor? {
+            text.attribute(.foregroundColor, at: offset, effectiveRange: nil) as? NSColor
         }
-
-        let singleParts = UsagePresentation.menuBarTitleParts(
-            windows: [fiveHour],
-            mode: .countdown,
-            now: now,
-            locale: Locale(identifier: "en_US_POSIX"),
-            timeZone: TimeZone(secondsFromGMT: 0)!
-        )
-        try require(singleParts.numberRanges == [NSRange(location: 0, length: 2)], "Single-window range should be the leading number: \(singleParts.numberRanges)")
-
-        // Decimal carry: rounding can gain a digit (9.5 → "10"), but the range
-        // must cover only the digits actually rendered ("9.5%"), never the dot.
-        let carryUp = RateLimitWindow(usedPercent: 90.5, windowDurationMins: 300, resetsAt: now.addingTimeInterval(4 * 3600).timeIntervalSince1970)
-        let carryParts = UsagePresentation.menuBarTitleParts(
-            windows: [carryUp],
-            mode: .countdown,
-            now: now,
-            locale: Locale(identifier: "en_US_POSIX"),
-            timeZone: TimeZone(secondsFromGMT: 0)!
-        )
-        try require(carryParts.title.hasPrefix("9.5%"), "Decimal-carry title should render the fractional percentage: \(carryParts.title)")
-        try require(carryParts.numberRanges == [NSRange(location: 0, length: 1)], "Decimal-carry range must cover only '9', not '9.': \(carryParts.numberRanges)")
-        let carryUpWide = RateLimitWindow(usedPercent: 0.5, windowDurationMins: 300, resetsAt: now.addingTimeInterval(4 * 3600).timeIntervalSince1970)
-        let carryWideParts = UsagePresentation.menuBarTitleParts(
-            windows: [carryUpWide],
-            mode: .countdown,
-            now: now,
-            locale: Locale(identifier: "en_US_POSIX"),
-            timeZone: TimeZone(secondsFromGMT: 0)!
-        )
-        try require(carryWideParts.title.hasPrefix("99.5%"), "Wide decimal-carry title is incorrect: \(carryWideParts.title)")
-        try require(carryWideParts.numberRanges == [NSRange(location: 0, length: 2)], "Wide decimal-carry range must cover only '99', not '99.': \(carryWideParts.numberRanges)")
-
+        try require(title(nil, windows: [window]).string == "68%", "Expected only weekly remaining quota")
+        try require(title(749, windows: [window]).string == "68%", "Context appeared below 75%")
+        let stale = UsagePresentation.menuBarTitle(windows: [window], context: nil, earlyReset: false, stale: true)
+        try require(stale.string == "68%" && color(stale, 0) == .systemGray, "Stale quota should keep the value in gray")
+        let warning = title(750, windows: [window])
+        try require(warning.string == "75% 68%", "Expected context before quota")
+        try require(color(warning, 0) == .systemOrange && color(warning, 4) == .systemGreen, "Wrong warning or quota color")
+        let critical = title(850, windows: [short, window], early: true)
+        try require(critical.string == "⚠ 85% 10% 68%", "Incorrect early reset or window order")
+        try require(color(critical, 2) == .systemRed && color(critical, 6) == .systemRed && color(critical, 10) == .systemGreen, "Incorrect critical or window colors")
+        try require(title(1001, windows: [window]).string == "100% 68%", "Context overflow")
+        try require(title(200, windows: [short, window]).string == "10% 68%", "Context stayed visible after compaction")
     }
 
     private static func checkAnnouncementLogic() throws {
@@ -394,7 +319,7 @@ enum SelfCheck {
             throw SelfCheckError.failed("Cache hit rate was not computed")
         }
         try require(abs(percent - 73.809) < 0.01, "Cache hit rate was \(percent), expected 73.8")
-        try require(UsagePresentation.cacheRateBadge(percent) == "CH73.8%", "Cache badge was \(UsagePresentation.cacheRateBadge(percent)), expected CH73.8%")
+        try require(UsagePresentation.cacheRatePercentage(percent) == "73.8%", "Cache rate was \(UsagePresentation.cacheRatePercentage(percent)), expected 73.8%")
 
         let path = "archived_sessions/append.jsonl"
         let file = root.appendingPathComponent(path)
@@ -440,7 +365,7 @@ enum SelfCheck {
         try require(UsagePresentation.cacheRatePercentage(-3) == "0.0%", "Cache percentage did not clamp low values")
         try require(UsagePresentation.cacheRatePercentage(140) == "100.0%", "Cache percentage did not clamp high values")
         try require(UsagePresentation.cacheRatePercentage(97) == "97.0%", "Cache percentage is not showing one decimal")
-        try require(UsagePresentation.cacheRateBadge(97.89) == "CH97.9%", "Cache badge does not round to one decimal")
+        try require(UsagePresentation.cacheRatePercentage(97.89) == "97.9%", "Cache rate does not round to one decimal")
     }
 
     /// The context reader must take both numbers from the newest `token_count`
@@ -508,7 +433,7 @@ enum SelfCheck {
         }
         try require(abs(percent - 84.529) < 0.01, "Context percentage was \(percent), expected 84.5")
         try require(context.reachedWarningThreshold(), "84.5% did not reach the warning threshold")
-        try require(UsagePresentation.contextBadge(percent) == "CXT84.5%", "Context badge was \(UsagePresentation.contextBadge(percent))")
+        try require(UsagePresentation.contextPercentage(percent) == "84.5%", "Context percentage was \(UsagePresentation.contextPercentage(percent))")
         try require(
             UsagePresentation.contextDetail(promptTokens: 218_423, contextWindow: 258_400) == "218k / 258k",
             "Context detail was \(UsagePresentation.contextDetail(promptTokens: 218_423, contextWindow: 258_400))"
@@ -539,7 +464,7 @@ enum SelfCheck {
         try require(unknown == nil && route.selected == nil, "Non-chat route retained context")
 
         try require(SessionContext().percent == nil, "Empty context reported a percentage")
-        try require(UsagePresentation.contextBadge(140) == "CXT100.0%", "Context badge did not clamp high values")
+        try require(UsagePresentation.contextPercentage(140) == "100.0%", "Context percentage did not clamp high values")
         try require(UsagePresentation.contextPercentage(-3) == "0.0%", "Context percentage did not clamp low values")
         try require(!SessionContext(promptTokens: 193_000, contextWindow: 258_400).reachedWarningThreshold(), "74.7% reached the warning threshold")
         try require(SessionContext(promptTokens: 193_800, contextWindow: 258_400).reachedWarningThreshold(), "75.0% did not reach the warning threshold")

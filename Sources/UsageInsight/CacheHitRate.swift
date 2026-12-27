@@ -27,10 +27,19 @@ struct CacheHitRate: Equatable, Sendable {
     }
 }
 
+/// Keep file cursors across refreshes and serialize scans off the main actor.
+actor CacheMonitor {
+    private let reader = CacheHitRateReader()
+
+    func today() -> CacheHitRate { reader.today() }
+}
+
 /// Best-effort reader for `CacheHitRate`. Every failure mode (missing home,
 /// unreadable file, unexpected record shape) is skipped rather than thrown, so a
 /// change in Codex's rollout format can never break the usage display.
-struct CacheHitRateReader: Sendable {
+final class CacheHitRateReader {
+    private var files: [URL: RolloutFile] = [:]
+    private var window: Range<Date>?
     let codexHome: URL
 
     init(codexHome: URL = CacheHitRateReader.defaultCodexHome) {
@@ -58,7 +67,19 @@ struct CacheHitRateReader: Sendable {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
 
+        if window?.lowerBound != start || (window?.upperBound ?? end) > end {
+            files.removeAll()
+        }
+        window = start..<end
+        var current: [URL: RolloutFile] = [:]
         var totals = CacheHitRate()
+        func include(_ file: URL) {
+            let rollout = files[file] ?? RolloutFile()
+            if let rate = rollout.refresh(file, from: start, to: end) {
+                totals.merge(rate)
+                current[file] = rollout
+            }
+        }
 
         // A session started before midnight keeps writing to the previous day's
         // directory, so start the walk one day early and filter on the parsed
@@ -69,7 +90,7 @@ struct CacheHitRateReader: Sendable {
         while day <= lastDay {
             let directory = sessionDirectory(forDay: day, calendar: calendar)
             for file in jsonlFiles(in: directory, modifiedAfter: start) {
-                totals.merge(RolloutFile(url: file).cacheHitRate(from: start, to: end))
+                include(file)
             }
             guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
             day = next
@@ -79,9 +100,10 @@ struct CacheHitRateReader: Sendable {
         // the window can hold records from it.
         let archiveRoot = codexHome.appendingPathComponent("archived_sessions", isDirectory: true)
         for file in jsonlFiles(in: archiveRoot, modifiedAfter: start) {
-            totals.merge(RolloutFile(url: file).cacheHitRate(from: start, to: end))
+            include(file)
         }
 
+        files = current
         return totals
     }
 
@@ -126,14 +148,23 @@ struct CacheHitRateReader: Sendable {
 /// the durable `token_usage_record` and once as the `event_msg`/`token_count`
 /// UI event, with identical token counts a fraction of a second apart. Both are
 /// parsed and the twins are collapsed, so the legacy-only files still count.
-private struct RolloutFile {
+private final class RolloutFile {
     static let sessionMarker = Data("\"token_usage_record\"".utf8)
     static let tokenCountMarker = Data("\"token_count\"".utf8)
 
     /// Twins are written back to back; anything further apart is a real repeat.
     static let twinTolerance: TimeInterval = 5
 
-    let url: URL
+    private var inode: UInt64?
+    private var modified: Date?
+    private var size: UInt64 = 0
+    private var offset: UInt64 = 0
+    private var skippingLine = false
+    private var nextTimestamp = Date.distantFuture
+    private var events: [Event] = []
+    private var previousTotals: [String: [Int]] = [:]
+    private var previousThread = ""
+    private var cached = CacheHitRate()
 
     private struct Event {
         let isSessionRecord: Bool
@@ -142,8 +173,40 @@ private struct RolloutFile {
         let cachedTokens: Int
     }
 
-    func cacheHitRate(from start: Date, to end: Date) -> CacheHitRate {
-        let events = parse(from: start, to: end)
+    func refresh(_ url: URL, from start: Date, to end: Date) -> CacheHitRate? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let id = attributes[.systemFileNumber] as? UInt64,
+              let length = attributes[.size] as? UInt64,
+              let date = attributes[.modificationDate] as? Date else { return nil }
+
+        if inode != id || length < size || (length == size && date != modified) || nextTimestamp < end {
+            offset = 0
+            skippingLine = false
+            cached = CacheHitRate()
+            events.removeAll()
+            previousTotals.removeAll()
+            previousThread = ""
+            nextTimestamp = .distantFuture
+        } else if length == size {
+            return cached
+        }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        let originalCount = events.count
+        do {
+            try handle.seek(toOffset: offset)
+            try scan(handle, through: length, from: start, to: end)
+        } catch {
+            return nil // Reader drops this cursor, so a failed read cannot commit partial totals.
+        }
+        inode = id
+        size = length
+        modified = date
+        if events.count != originalCount { cached = summarize() }
+        return cached
+    }
+
+    private func summarize() -> CacheHitRate {
         guard !events.isEmpty else { return CacheHitRate() }
 
         var totals = CacheHitRate()
@@ -172,68 +235,107 @@ private struct RolloutFile {
         return totals
     }
 
-    private func parse(from start: Date, to end: Date) -> [Event] {
-        guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else { return [] }
-        var events: [Event] = []
-        // Legacy files repeat the same cumulative totals across consecutive
-        // events that consumed nothing; those repeats are not new usage.
-        var previousTotals: [String: [Int]] = [:]
-        var previousThread = ""
-
-        for line in data.split(separator: 0x0A) {
-            let isSessionRecord = line.range(of: Self.sessionMarker) != nil
-            guard isSessionRecord || line.range(of: Self.tokenCountMarker) != nil else { continue }
-            guard
-                let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                let payload = object["payload"] as? [String: Any],
-                let timestamp = (object["timestamp"] as? String).flatMap(Self.parseTimestamp),
-                timestamp >= start, timestamp < end
-            else {
-                continue
+    // Read only the snapshot length. A concurrent append belongs to the next refresh.
+    // Usage records are small. Discard oversized lines (e.g. inline image payloads)
+    // through their newline without buffering the rest of the attachment.
+    private func scan(_ handle: FileHandle, through length: UInt64, from start: Date, to end: Date) throws {
+        let limit = 1024 * 1024
+        var line = Data()
+        var position = offset
+        while position < length {
+            let count = Int(min(256 * 1024, length - position))
+            // FileHandle also autoreleases the read buffer. Drain it inside each iteration.
+            try autoreleasepool {
+                guard let chunk = try handle.read(upToCount: count), !chunk.isEmpty else {
+                    throw CocoaError(.fileReadUnknown)
+                }
+                chunk.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                    guard let base = bytes.baseAddress else { return }
+                    var index = 0
+                    while index < bytes.count {
+                        let newline = memchr(base + index, 10, bytes.count - index)
+                        let stop = newline.map { base.distance(to: $0) } ?? bytes.count
+                        if line.count + stop - index > limit { skippingLine = true }
+                        if !skippingLine { line.append(chunk[index..<stop]) }
+                        if newline != nil {
+                            if !skippingLine { consume(line, from: start, to: end) }
+                            line.removeAll(keepingCapacity: true)
+                            skippingLine = false
+                            offset = position + UInt64(stop + 1)
+                        }
+                        index = stop + 1
+                    }
+                }
+                position += UInt64(chunk.count)
             }
+        }
+        // A valid final line without LF counts immediately. Revisit incomplete
+        // JSON on append, but never count a complete record twice.
+        if skippingLine {
+            offset = length
+        } else if !line.isEmpty {
+            let before = events.count
+            consume(line, from: start, to: end)
+            if events.count > before { offset = length }
+        }
+    }
 
-            if isSessionRecord {
-                guard let usage = payload["usage"] as? [String: Any] else { continue }
-                previousThread = (payload["thread_id"] as? String) ?? previousThread
-                events.append(
-                    Event(
-                        isSessionRecord: true,
-                        timestamp: timestamp,
-                        promptTokens: int(usage["input_tokens"]),
-                        cachedTokens: int(usage["cached_input_tokens"])
-                    )
-                )
-                continue
-            }
+    private func consume(_ line: Data, from start: Date, to end: Date) {
+        let isSessionRecord = line.range(of: Self.sessionMarker) != nil
+        guard isSessionRecord || line.range(of: Self.tokenCountMarker) != nil else { return }
+        guard
+            let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+            let payload = object["payload"] as? [String: Any],
+            let timestamp = (object["timestamp"] as? String).flatMap(Self.parseTimestamp),
+            timestamp >= start
+        else {
+            return
+        }
 
-            guard (payload["type"] as? String) == "token_count",
-                  let info = payload["info"] as? [String: Any],
-                  let last = info["last_token_usage"] as? [String: Any] else {
-                continue
-            }
-            let total = info["total_token_usage"] as? [String: Any]
-            let thread = (payload["thread_id"] as? String) ?? previousThread
-            let signature = [
-                int(total?["input_tokens"]),
-                int(total?["cached_input_tokens"]),
-                int(total?["output_tokens"])
-            ]
-            if let previous = previousTotals[thread], previous == signature { continue }
-            previousTotals[thread] = signature
-
+        guard timestamp < end else {
+            nextTimestamp = min(nextTimestamp, timestamp)
+            return
+        }
+        if isSessionRecord {
+            guard let usage = payload["usage"] as? [String: Any] else { return }
+            previousThread = (payload["thread_id"] as? String) ?? previousThread
             events.append(
                 Event(
-                    isSessionRecord: false,
+                    isSessionRecord: true,
                     timestamp: timestamp,
-                    // Codex bills `input_tokens` as the whole prompt:
-                    // `total_tokens` equals `input_tokens + output_tokens`, so the
-                    // cached part is already included in `input_tokens`.
-                    promptTokens: int(last["input_tokens"]),
-                    cachedTokens: int(last["cached_input_tokens"])
+                    promptTokens: int(usage["input_tokens"]),
+                    cachedTokens: int(usage["cached_input_tokens"])
                 )
             )
+            return
         }
-        return events
+
+        guard (payload["type"] as? String) == "token_count",
+              let info = payload["info"] as? [String: Any],
+              let last = info["last_token_usage"] as? [String: Any] else {
+            return
+        }
+        let total = info["total_token_usage"] as? [String: Any]
+        let thread = (payload["thread_id"] as? String) ?? previousThread
+        let signature = [
+            int(total?["input_tokens"]),
+            int(total?["cached_input_tokens"]),
+            int(total?["output_tokens"])
+        ]
+        if let previous = previousTotals[thread], previous == signature { return }
+        previousTotals[thread] = signature
+
+        events.append(
+            Event(
+                isSessionRecord: false,
+                timestamp: timestamp,
+                // Codex bills `input_tokens` as the whole prompt:
+                // `total_tokens` equals `input_tokens + output_tokens`, so the
+                // cached part is already included in `input_tokens`.
+                promptTokens: int(last["input_tokens"]),
+                cachedTokens: int(last["cached_input_tokens"])
+            )
+        )
     }
 
     private func int(_ value: Any?) -> Int {

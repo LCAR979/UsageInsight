@@ -382,7 +382,11 @@ enum SelfCheck {
         let timeZone = TimeZone(identifier: "UTC") ?? .current
         let start = try requireDate("2026-03-05T00:00:00Z")
         let end = try requireDate("2026-03-05T12:00:00Z")
-        let rate = CacheHitRateReader(codexHome: root).rate(from: start, to: end, timeZone: timeZone)
+        let reader = CacheHitRateReader(codexHome: root)
+        func read(_ until: Date) -> CacheHitRate {
+            reader.rate(from: start, to: until, timeZone: timeZone)
+        }
+        let rate = read(end)
 
         try require(rate.promptTokens == 2100, "Cache prompt tokens were \(rate.promptTokens), expected 2100")
         try require(rate.cachedTokens == 1550, "Cache read tokens were \(rate.cachedTokens), expected 1550")
@@ -392,10 +396,44 @@ enum SelfCheck {
         try require(abs(percent - 73.809) < 0.01, "Cache hit rate was \(percent), expected 73.8")
         try require(UsagePresentation.cacheRateBadge(percent) == "CH73.8%", "Cache badge was \(UsagePresentation.cacheRateBadge(percent)), expected CH73.8%")
 
+        let path = "archived_sessions/append.jsonl"
+        let file = root.appendingPathComponent(path)
+        func append(_ text: String) throws {
+            let handle = try FileHandle(forWritingTo: file)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            try handle.write(contentsOf: Data(text.utf8))
+        }
+        let record = sessionRecord("2026-03-05T06:00:00Z", input: 70, cached: 30)
+        let twin = legacyRecord("2026-03-05T06:00:01Z", lastInput: 70, lastCached: 30, totalInput: 70, totalCached: 30)
+        try write([String(repeating: "x", count: 2_000_000), twin], to: path)
+        let added = CacheHitRate(promptTokens: 2170, cachedTokens: 1580)
+        try require(read(end) == added, "Lost record after oversized line")
+        try append(String(record.prefix(30)))
+        try require(read(end) == added, "Counted partial record")
+        try append(String(record.dropFirst(30)) + "\n" + twin + "\n" + record)
+        try require(read(end) == CacheHitRate(promptTokens: 2240, cachedTokens: 1610), "Split twins or unterminated line miscounted")
+        try append("\n")
+        try require(read(end).promptTokens == 2240, "Final line counted twice")
+        try write([record], to: path)
+        try require(read(end) == added, "Replaced file retained old totals")
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.truncate(atOffset: 0)
+        try handle.close()
+        try require(read(end) == rate, "Truncated file retained old totals")
+        try append(String(repeating: "x", count: 1_100_000))
+        try require(read(end) == rate, "Oversized partial line changed totals")
+        try append(record + "\n" + record + "\n")
+        try require(read(end) == added, "Parsed a suffix of an oversized line")
+        try fileManager.removeItem(at: file)
+        try require(read(end) == rate, "Deleted file retained totals")
+        try require(read(end.addingTimeInterval(7200)).promptTokens == 3100, "Future record never became visible")
+        try require(read(end) == rate, "Earlier window retained future records")
+
         // Same-day rollouts that recorded nothing must not report a rate.
         let emptyStart = try requireDate("2026-03-06T00:00:00Z")
         let emptyEnd = try requireDate("2026-03-06T12:00:00Z")
-        let empty = CacheHitRateReader(codexHome: root)
+        let empty = reader
             .rate(from: emptyStart, to: emptyEnd, timeZone: timeZone)
         try require(empty.percent == nil, "Empty window reported a cache hit rate")
         try require(CacheHitRate().percent == nil, "Empty totals reported a cache hit rate")

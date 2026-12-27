@@ -14,6 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let defaults = UserDefaults.standard
 
     private var snapshot: UsageSnapshot?
+    private let cacheMonitor = CacheMonitor()
     private var cacheHitRate: CacheHitRate?
     private let selectionMonitor = SelectionMonitor()
     private var selectedChat: SelectedChat?
@@ -125,9 +126,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } catch {
                 latestError = error
             }
-            cacheHitRate = await Task.detached(priority: .utility) {
-                CacheHitRateReader().today()
-            }.value
+            cacheHitRate = await cacheMonitor.today()
             isRefreshing = false
             updateStatusItem()
         }

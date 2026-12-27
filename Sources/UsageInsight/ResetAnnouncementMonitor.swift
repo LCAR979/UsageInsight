@@ -26,12 +26,6 @@ struct ResetAnnouncement: Codable, Equatable, Sendable {
     var newestResetPost: AnnouncementPost? {
         posts.max { $0.publishedAt < $1.publishedAt }
     }
-
-    /// The time the newest announcement says the reset happened / will happen.
-    var announcedResetAt: Date? {
-        guard let newest = newestResetPost else { return nil }
-        return newest.effectiveResetAt ?? newest.publishedAt
-    }
 }
 
 /// How strongly the UI should react to the current announcements.
@@ -161,14 +155,7 @@ struct ResetAnnouncementMonitor {
 
     /// Decides how strongly the UI should react.
     ///
-    /// Rules:
-    ///  - No fresh posts → `.none`.
-    ///  - No theoretical reset (usage unavailable) → `.info`.
-    ///  - The announced reset falls outside the current quota window (previous
-    ///    cycle) → `.info`.
-    ///  - The announced reset is more than 1 hour earlier than the scheduled
-    ///    reset → `.early`.
-    ///  - Otherwise → `.info`.
+    /// A confirmed announcement may precede a precise delivery time.
     static func assessLevel(
         posts: [AnnouncementPost],
         theoreticalResetAt: Date?,
@@ -185,23 +172,43 @@ struct ResetAnnouncementMonitor {
             return .none
         }
 
-        let announced = newest.effectiveResetAt ?? newest.publishedAt
-        guard let theoretical = theoreticalResetAt else {
+        guard newest.publishedAt <= now, newest.signalStrength >= resetThreshold,
+              let theoretical = theoreticalResetAt,
+              let minutes = windowDurationMins, minutes > 0,
+              theoretical.addingTimeInterval(-Double(minutes) * 60) <= now else {
             return .info
         }
 
-        // The announced reset must fall inside the current quota window;
-        // otherwise it belongs to a previous cycle and is not actionable.
-        let windowSeconds = TimeInterval(max(windowDurationMins ?? 7 * 24 * 60, 1)) * 60
-        let windowStart = theoretical.addingTimeInterval(-windowSeconds)
-        guard announced.timeIntervalSince(windowStart) > -2 * 3600 else {
-            return .info
+        guard let announced = newest.effectiveResetAt else {
+            guard theoretical > now, newest.publishedAt >= theoretical.addingTimeInterval(-Double(minutes) * 60),
+                  let expiry = undatedExpiry(for: newest), now < expiry else { return .info }
+            return .early
         }
-
-        if announced.timeIntervalSince(theoretical) < -3600 {
+        if announced > now && announced.timeIntervalSince(theoretical) < -3600 {
             return .early
         }
         return .info
+    }
+
+    // An expiry bounds the lifetime of the notice. It is never a forecast.
+    private static func undatedExpiry(for post: AnnouncementPost) -> Date? {
+        let text = post.text.lowercased().replacingOccurrences(of: "’", with: "'")
+        guard !text.contains("?"),
+              !text.contains(#/\b(maybe|might|could|should|if|hope|wish|no reset|not reset|won't|not going to|banked|yesterday|failed|cancelled|canceled)\b/#),
+              // Re-fetching a timed notice after expiry must not turn it into an open-ended one.
+              parseEffectiveResetDate(from: text, publishedAt: post.publishedAt, now: post.publishedAt) == nil,
+              !text.contains(#/\b[0-9]{1,2}(:[0-9]{2}|\s*[ap]\.?m\b)/#),
+              text.contains(#/\b(we('ll| will) (also )?(do a (full )?)?reset|tomorrow,? we reset|reset (is |will be )?(coming|landing|tomorrow|today|tonight|soon|by eod|scheduled|confirmed)|reset will (land|happen|roll out))\b/#)
+        else { return nil }
+
+        let tomorrow = text.contains("tomorrow")
+        if tomorrow || text.contains(#/\b(eod|today|tonight|end of day)\b/#) {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+            return calendar.date(byAdding: .day, value: tomorrow ? 2 : 1,
+                                 to: calendar.startOfDay(for: post.publishedAt))
+        }
+        return post.publishedAt.addingTimeInterval(24 * 3600)
     }
 
     // MARK: Text classification
@@ -239,27 +246,65 @@ struct ResetAnnouncementMonitor {
         return formatter.date(from: string)
     }
 
-    /// Every date NSDataDetector finds in the text (uses the user's locale and
-    /// time zone, which matches how announcements are written).
-    static func dates(in text: String) -> [Date] {
-        guard let detector = try? NSDataDetector(
-            types: NSTextCheckingResult.CheckingType.date.rawValue
-        ) else { return [] }
-        var found: [Date] = []
-        let nsRange = NSRange(text.startIndex..., in: text)
-        detector.enumerateMatches(in: text, range: nsRange) { match, _, _ in
-            if let date = match?.date { found.append(date) }
-        }
-        return found
+    private static func isVagueOrHistorical(_ lower: String) -> Bool {
+        lower.contains("banked reset") || lower.contains("yesterday") ||
+            lower.contains("last night") || lower.contains("or so") || lower.contains("eod")
     }
 
-    /// If the post names an explicit future reset time ("will reset at Aug 13
-    /// 5pm PDT"), use it as the effective reset time.
-    static func parseEffectiveResetDate(from text: String, now: Date) -> Date? {
-        let horizon = now.addingTimeInterval(30 * 24 * 3600)
-        return dates(in: text)
-            .filter { $0 > now && $0 < horizon }
-            .min()
+    /// Resolve all clocks from the publication instant, never the polling date.
+    static func parseEffectiveResetDate(from text: String, publishedAt: Date, now: Date) -> Date? {
+        let lower = text.lowercased()
+        guard !isVagueOrHistorical(lower) else { return nil }
+
+        let days = lower.matches(of: #/\b(today|tomorrow)\b/#)
+        let clocks = lower.matches(of: #/\b([01]?[0-9]|2[0-3])(?::([0-5][0-9]))?\s*(?:([ap])\.?m\.?)?\s*(pst|pdt|pt|utc|gmt|pacific time)\b/#)
+        let durations = lower.matches(of: #/\b(?:in|within)\s+(?:the\s+)?(?:next\s+)?(?:(an?|one|two|three|[0-9]{1,3})\s+)?(hours?|minutes?|mins?)\b/#)
+        if let duration = durations.first {
+            guard durations.count == 1, days.isEmpty, clocks.isEmpty else { return nil }
+            guard duration.1 != nil || duration.0.hasSuffix("next hour") else { return nil }
+            let amount = String(duration.1 ?? "one")
+            let words = ["a": 1, "an": 1, "one": 1, "two": 2, "three": 3]
+            guard let value = words[amount] ?? Int(amount), value > 0 else { return nil }
+            let seconds = value * (duration.2.hasPrefix("hour") ? 3600 : 60)
+            let deadline = publishedAt.addingTimeInterval(Double(seconds))
+            return seconds <= 86400 && deadline > now ? deadline : nil
+        }
+
+        guard days.count <= 1, clocks.count == 1, let time = clocks.first,
+              var hour = Int(time.1) else { return nil }
+        if let meridiem = time.3 {
+            guard (1...12).contains(hour) else { return nil }
+            hour = hour % 12 + (meridiem == "p" ? 12 : 0)
+        } else if time.2 == nil { return nil }
+        let minute = time.2.flatMap { Int($0) } ?? 0
+        var calendar = Calendar(identifier: .gregorian)
+        switch time.4 {
+        case "pst": calendar.timeZone = TimeZone(secondsFromGMT: -8 * 3600)!
+        case "pdt": calendar.timeZone = TimeZone(secondsFromGMT: -7 * 3600)!
+        case "pt", "pacific time": calendar.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+        default: calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        }
+
+        let dates = lower.matches(of: #/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+([0-9]{1,2})(?:st|nd|rd|th)?\b(?:,?\s+(20[0-9]{2}))?/#)
+        let offset = days.first?.1 == "tomorrow" ? 1 : 0
+        guard let day = calendar.date(byAdding: .day, value: offset, to: publishedAt) else { return nil }
+        var parts = calendar.dateComponents([.year, .month, .day], from: day)
+        if dates.isEmpty && lower.contains(#/\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|[0-9]+[\/-][0-9]+)\b/#) {
+            return nil
+        }
+        if let date = dates.first {
+            let months = ["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"]
+            guard days.isEmpty, dates.count == 1, let month = months.firstIndex(of: String(date.1)) else { return nil }
+            if let year = date.3 { parts.year = Int(year) }
+            else if parts.month == 12 && month == 0 { parts.year = (parts.year ?? 0) + 1 }
+            parts.month = month + 1
+            parts.day = Int(date.2)
+        }
+        parts.hour = hour
+        parts.minute = minute
+        guard let date = calendar.date(from: parts), calendar.date(date, matchesComponents: parts),
+              date > now, date > publishedAt, date.timeIntervalSince(publishedAt) <= 30 * 86400 else { return nil }
+        return date
     }
 
     // MARK: Sources
@@ -290,7 +335,7 @@ struct ResetAnnouncementMonitor {
                 url: "https://bsky.app/profile/\(handle)/post/\(rkey)",
                 publishedAt: createdAt,
                 signalStrength: strength,
-                effectiveResetAt: Self.parseEffectiveResetDate(from: text, now: now)
+                effectiveResetAt: Self.parseEffectiveResetDate(from: text, publishedAt: createdAt, now: now)
             )
         }
     }
@@ -374,12 +419,26 @@ struct ResetAnnouncementMonitor {
             ?? Self.parseISO8601(post.publishedAt)
             ?? Self.parseISO8601(post.activationAt) else { return nil }
 
-        let strength = post.tweetAssessment?.resetSignalStrength ?? Self.signalStrength(of: text)
+        let linkedReply = post.resetProvenance == "reply-context" && post.completionPolicy == "scheduled-delivery"
+            && Self.isResetRelated(post.context ?? "")
+        let category = post.tweetAssessment?.category
+        guard category != "none" else { return nil }
+        let strength = linkedReply ? Self.resetThreshold : Self.signalStrength(of: text)
         guard strength >= Self.resetThreshold else { return nil }
 
-        let effective = Self.parseISO8601(post.activationAt)
-            ?? Self.parseISO8601(post.announcedAt)
-            ?? Self.parseEffectiveResetDate(from: text, now: now)
+        // activationAt may equal publication. Only use a delivery timestamp
+        // for a scheduled event, never a completion or a vague estimate.
+        let completed = post.completionPolicy == "observed"
+            || (category == "reset_completed" && post.completionPolicy != "scheduled-delivery")
+        let scheduled = post.completionPolicy == "scheduled-delivery" ? Self.parseISO8601(post.effectiveAt) : nil
+        var effective: Date?
+        if !completed {
+            effective = Self.parseEffectiveResetDate(from: text, publishedAt: published, now: now)
+            if effective == nil, let scheduled, scheduled > now, scheduled > published,
+               !Self.isVagueOrHistorical(text.lowercased()) {
+                effective = scheduled
+            }
+        }
         return AnnouncementPost(
             source: "WillTiboReset (Tibo)",
             authorName: "Tibo",
@@ -387,7 +446,7 @@ struct ResetAnnouncementMonitor {
             text: text,
             url: url,
             publishedAt: published,
-            signalStrength: strength,
+            signalStrength: completed ? 0 : strength,
             effectiveResetAt: effective
         )
     }
@@ -416,7 +475,7 @@ struct ResetAnnouncementMonitor {
                 url: canonical,
                 publishedAt: published,
                 signalStrength: strength,
-                effectiveResetAt: Self.parseEffectiveResetDate(from: text, now: now)
+                effectiveResetAt: Self.parseEffectiveResetDate(from: text, publishedAt: published, now: now)
             ))
         }
 
@@ -514,6 +573,10 @@ private struct WTRPost: Decodable {
     let pubDate: String?
     let announcedAt: String?
     let activationAt: String?
+    let effectiveAt: String?
+    let completionPolicy: String?
+    let resetProvenance: String?
+    let context: String?
     let publishedAt: String?
     let activityType: String?
     let tweetAssessment: WTRAssessment?
@@ -521,7 +584,6 @@ private struct WTRPost: Decodable {
 
 private struct WTRAssessment: Decodable {
     let category: String?
-    let resetSignalStrength: Int?
 }
 
 private struct WillTiboPrediction: Decodable {

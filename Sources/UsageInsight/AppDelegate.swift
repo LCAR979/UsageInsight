@@ -3,9 +3,11 @@ import AppKit
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let refreshInterval: TimeInterval = 30
+    private static let fulfilledResetKey = "fulfilledEarlyResetDeadline"
+    private static let fulfilledPostKey = "fulfilledEarlyResetPost"
     private static let monitorEnabledKey = "resetMonitorEnabled"
     private static let monitorAccountsKey = "resetMonitorAccounts"
-    private static let announcementCacheKey = "resetAnnouncementCache"
+    private static let announcementCacheKey = "resetAnnouncementCache.v2"
 
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let client = CodexAppServerClient()
@@ -23,7 +25,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var refreshTimer: Timer?
 
     private var announcement: ResetAnnouncement?
-    private var announcementLevel: ResetAlertLevel = .none
+    private var resetTimer: Timer?
+    private var refreshAfterReset = false
+    private static let envelope: NSImage? = {
+        guard let image = NSImage(systemSymbolName: "envelope.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 10, weight: .medium).applying(.init(paletteColors: [.systemBlue])))
+            else { return nil }
+        // AppKit renders symbol state images as monochrome templates.
+        return NSImage(size: NSSize(width: 13, height: 13), flipped: false) { rect in
+            let scale = min(rect.width / image.size.width, rect.height / image.size.height)
+            let width = image.size.width * scale
+            let height = image.size.height * scale
+            image.draw(in: NSRect(x: rect.midX - width / 2, y: rect.midY - height / 2, width: width, height: height))
+            return true
+        }
+    }()
     private var monitorTimer: Timer?
     private var isCheckingAnnouncements = false
 
@@ -49,13 +65,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         selectionTask?.cancel()
         refreshTimer?.invalidate()
+        resetTimer?.invalidate()
         monitorTimer?.invalidate()
     }
 
     private func configureStatusItem() {
         guard let button = statusItem.button else { return }
 
-        button.image = nil
         button.font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .medium)
         button.title = "…"
         button.toolTip = "Loading ChatGPT usage…"
@@ -84,22 +100,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { [weak self] in
             guard let self else { return }
             do {
-                let freshSnapshot = try await client.fetchUsage()
-                snapshot = freshSnapshot
-                latestError = nil
-                updateAnnouncementLevel()
+                acceptUsage(try await client.fetchUsage())
             } catch {
                 latestError = error
             }
             cacheHitRate = await cacheMonitor.today()
             isRefreshing = false
             updateStatusItem()
+            if refreshAfterReset {
+                refreshAfterReset = false
+                refreshUsage()
+            }
+        }
+    }
+
+    private func acceptUsage(_ fresh: UsageSnapshot) {
+        if fresh.observedReset(since: snapshot), let post = pendingResetPost {
+            if let deadline = post.effectiveResetAt {
+                defaults.set(deadline, forKey: Self.fulfilledResetKey)
+            } else {
+                defaults.set(post.url, forKey: Self.fulfilledPostKey)
+            }
+        }
+        snapshot = fresh
+        latestError = nil
+    }
+
+    private func scheduleResetBoundary(_ date: Date?, now: Date) {
+        let boundary = date.map { $0.timeIntervalSince(now) > UsagePresentation.clockHorizon
+            ? $0.addingTimeInterval(-UsagePresentation.clockHorizon) : $0 }
+        guard resetTimer?.fireDate != boundary else { return }
+        resetTimer?.invalidate()
+        resetTimer = nil
+        guard let boundary, let date else { return }
+        let timer = Timer(fireAt: boundary, interval: 0, target: self,
+                          selector: #selector(resetBoundaryReached(_:)), userInfo: date, repeats: false)
+        resetTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    @objc private func resetBoundaryReached(_ timer: Timer) {
+        guard timer === resetTimer, let date = timer.userInfo as? Date else { return }
+        resetTimer = nil
+        updateStatusItem()
+        if date <= Date() {
+            if isRefreshing { refreshAfterReset = true } else { refreshUsage() }
         }
     }
 
     private func updateStatusItem() {
         guard let button = statusItem.button else { return }
 
+        let now = Date()
+        let post = earlyResetPost
+        let earlyReset = post.map { $0.effectiveResetAt.map(EarlyResetTiming.scheduled) ?? .undated }
+        scheduleResetBoundary(post?.effectiveResetAt, now: now)
         guard let snapshot else {
             button.title = latestError == nil ? "…" : "!"
             button.toolTip = latestError?.localizedDescription ?? "ChatGPT usage is unavailable."
@@ -114,7 +169,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         button.attributedTitle = UsagePresentation.menuBarTitle(
-            windows: windows, context: sessionContext, earlyReset: announcementLevel == .early, stale: latestError != nil
+            windows: windows, context: sessionContext, stale: latestError != nil, earlyReset: earlyReset, now: now
         )
 
         var details = windows.map { window in
@@ -131,7 +186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let count = snapshot.availableResetCredits, count > 0 { account.append("Reset credits: \(count)") }
         details.append(account.joined(separator: " · "))
         if let latestError { details.append(latestError.localizedDescription) }
-        if announcementLevel == .early { details.append("Early reset details in menu") }
+        if let date = post?.effectiveResetAt { details.append("Early reset   \(UsagePresentation.absoluteReset(date))") }
         button.toolTip = details.joined(separator: "\n")
     }
 
@@ -190,9 +245,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(item)
         }
         menu.addItem(.separator())
-        if announcementLevel != .none, announcement?.newestResetPost != nil {
-            let text = announcementLevel == .early ? "Early reset…" : "Reset announcement…"
-            menu.addItem(actionItem(text, action: #selector(showAnnouncementDetails)))
+        if let post = earlyResetPost {
+            let notice = actionItem("Early reset…", action: #selector(showAnnouncementDetails))
+            notice.offStateImage = Self.envelope
+            notice.representedObject = post
+            menu.addItem(notice)
+            menu.addItem(.separator())
         }
         let monitor = actionItem("Monitor resets", action: #selector(toggleMonitorEnabled))
         // Keep AppKit from collapsing the state column when the only toggle is off.
@@ -303,7 +361,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func checkAnnouncements() {
         guard monitorEnabled else {
-            announcementLevel = .none
             updateStatusItem()
             return
         }
@@ -315,23 +372,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let result = await monitor.fetchAnnouncements()
             guard let self else { return }
             announcement = result
-            updateAnnouncementLevel()
             cacheAnnouncement()
             updateStatusItem()
             isCheckingAnnouncements = false
         }
     }
 
-    private func updateAnnouncementLevel() {
-        guard monitorEnabled else {
-            announcementLevel = .none
-            return
-        }
-        announcementLevel = ResetAnnouncementMonitor.assessLevel(
-            posts: announcement?.posts ?? [],
-            theoreticalResetAt: snapshot?.primaryWindow?.resetDate,
-            windowDurationMins: snapshot?.primaryWindow?.windowDurationMins
-        )
+    private var earlyResetPost: AnnouncementPost? {
+        guard latestError == nil, let post = pendingResetPost,
+              defaults.string(forKey: Self.fulfilledPostKey) != post.url else { return nil }
+        if let deadline = post.effectiveResetAt,
+           defaults.object(forKey: Self.fulfilledResetKey) as? Date == deadline { return nil }
+        return post
+    }
+
+    private var pendingResetPost: AnnouncementPost? {
+        guard monitorEnabled, let announcement,
+              let window = snapshot?.primaryWindow,
+              ResetAnnouncementMonitor.assessLevel(
+                posts: announcement.posts, theoreticalResetAt: window.resetDate,
+                windowDurationMins: window.windowDurationMins
+              ) == .early else { return nil }
+        return announcement.newestResetPost
     }
 
     private func loadCachedAnnouncement() {
@@ -340,7 +402,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         announcement = cached
-        updateAnnouncementLevel()
     }
 
     private func cacheAnnouncement() {
@@ -357,25 +418,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         monitorEnabled.toggle()
         if monitorEnabled {
             checkAnnouncements()
-        } else {
-            announcementLevel = .none
         }
         updateStatusItem()
     }
 
-    @objc private func showAnnouncementDetails() {
-        guard let post = announcement?.newestResetPost else { return }
+    @objc private func showAnnouncementDetails(_ sender: NSMenuItem) {
+        guard let post = sender.representedObject as? AnnouncementPost else { return }
         let alert = NSAlert()
-        alert.alertStyle = announcementLevel == .early ? .warning : .informational
-        alert.messageText = announcementLevel == .early ? "Early Codex reset" : "Codex reset announcement"
+        alert.alertStyle = .informational
+        alert.icon = NSImage(systemSymbolName: "envelope.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(paletteColors: [.systemBlue]))
+        alert.messageText = "Early Codex reset"
         var lines: [String] = []
         if let date = post.effectiveResetAt {
             lines.append("Announced reset: \(UsagePresentation.absoluteReset(date))")
+            lines.append("Time left: \(UsagePresentation.countdown(to: date))")
+            if let scheduled = snapshot?.primaryWindow?.resetDate {
+                lines.append("Scheduled reset: \(UsagePresentation.absoluteReset(scheduled))")
+            }
         } else {
-            lines.append("Posted: \(UsagePresentation.absoluteReset(post.publishedAt))")
-        }
-        if let date = snapshot?.primaryWindow?.resetDate {
-            lines.append("Scheduled reset: \(UsagePresentation.absoluteReset(date))")
+            lines.append(post.text)
         }
         lines.append("Source: \(post.authorName)")
         alert.informativeText = lines.joined(separator: "\n")

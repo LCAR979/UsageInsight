@@ -30,13 +30,7 @@ The desktop log’s latest main-process `ownerRoutePath=/local/<id>` identifies 
 
 OpenAI sometimes resets Codex/ChatGPT quotas **earlier than the scheduled time**, and the community tracks the announcements — most notably Tibo ([@thsottiaux](https://x.com/thsottiaux)), who posts reset notices on X. UsageInsight now watches these public signals and warns you when an early reset is announced, so you can adjust your usage plan before it happens.
 
-When an early reset is detected the menu-bar title gains an orange ⚠ marker:
-
-```text
-⚠ 66%
-```
-
-Choose **Early reset…** next to the reset monitoring controls to compare times, see the source and open the original post. Hover over the menu-bar percentage for your plan, last usage update and available reset credits.
+A confirmed upcoming reset without a specific time shows an orange hourglass alone after the quota. Select **Early reset…** to read the announcement, then **View post** for the source. Once a time is known, the final 24 hours also show the scheduled early reset in local 24-hour time (`HH:mm`). The time may be an announced deadline or estimate. At that time the indicator disappears and the app requests fresh usage. If an earlier poll observes full recovery or a usage drop with a later reset date in the same primary window, the app hides that deadline across restarts. Select the envelope row **Early reset…** to see the date, countdown and source. Hover over the menu-bar percentage for your plan, last usage update and available reset credits.
 
 **Monitor resets** toggles announcement checks and shows source health and the last check time on hover.
 
@@ -48,7 +42,7 @@ Data sources (all public, no API key, no cookies):
 | [WillTiboReset](https://github.com/EvanProgramming/willtiboreset) (`willcodexquotareset.com/api/forecast` + committed `output/prediction.json`) | Tibo's posts, structured completed/pending reset announcements, survival-model reset probabilities, latest-reset history |
 | [CodexResetMonitor](https://github.com/KyleStay/codex-reset-monitor) (`snapshot.json`) | Administrator-approved reset announcements with canonical X URLs, OpenAI status incidents |
 
-Detection is conservative: an announcement only flags the UI as **early** when it is fresh (≤ 4 days), belongs to your current quota window, and names a reset more than one hour earlier than your scheduled reset. The monitor refreshes every 10 minutes, is best-effort (a failing source never breaks usage display), and never uploads anything. No X API token is needed.
+A timed alert requires a fresh announcement (under four days old) for a reset more than one hour ahead of the scheduled reset in the active quota window. An undated alert requires an explicit commitment. It expires at the end of the announced Pacific day for today or tomorrow, or after 24 hours if no day is given. These cutoffs never appear as predicted reset times. The parser anchors today, tomorrow and explicit durations to the post time. It reads Pacific and UTC/GMT clocks, including time-only follow-ups with verified reset context. Vague deadlines such as end of day alone do not trigger a clock. The monitor refreshes every 10 minutes, is best-effort (a failing source never breaks usage display), and never uploads anything. No X API token is needed.
 
 Other people have definitely hit this too — early/off-cycle resets are a documented community phenomenon. Besides the two projects above there are trackers such as codexresetradar.com and codexresets.com; WillTiboReset's history records resets on Jul 25/26/28, Aug 1 and Aug 10, 2026 (several "Tibo confirmed on X").
 
@@ -84,7 +78,7 @@ The cache hit rate and the context fill are the two figures that do **not** come
 
 - Refreshes usage and the cache hit rate on launch and every 30 seconds; checks reset announcements on launch and every ten minutes.
 - Shows remaining capacity per quota window in green at 50% or more, orange at 20–49%, and red below 20% (each window is colored independently).
-- When an early reset is announced, the title shows an orange ⚠ marker and the menu includes **Early reset…**.
+- When an early reset is announced, the title shows an orange hourglass and the menu includes **Early reset…**.
 - Shows the reset date and time left together for each quota. Context is blue below 75%, orange from 75%, and red from 85%.
 - Finds Codex from `CODEX_PATH`, your shell `PATH`, common install locations, and nvm installations.
 - Shows all returned primary and secondary limit windows in the right-click menu.
@@ -99,7 +93,7 @@ If the title shows `!`, hover for the error or open the menu for usage status.
 - **No ChatGPT usage window is available:** run `codex login` and sign in with ChatGPT. API-key-only sessions do not expose a ChatGPT plan allowance.
 - **The response format changed:** update Codex first, then rebuild this app.
 - **The monitor tooltip lists a source error:** the announcement sources are best-effort and independent — a single failing source is normal (e.g., a mirror account being rate-limited). The monitor retries automatically every ten minutes.
-- **The ⚠ marker won't disappear:** the monitor keeps flagging a fresh early-reset announcement for up to 4 days. Once the quota actually resets, your usage window refreshes; you can also turn the monitor off with **Monitor resets**.
+- **No hourglass:** an unconfirmed rumor, an elapsed reset or a failed quota refresh hides both the icon and the menu item. Check **Monitor resets** to enable monitoring.
 
 ## Data-source note
 

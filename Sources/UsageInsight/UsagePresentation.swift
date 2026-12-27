@@ -1,8 +1,18 @@
 import AppKit
 
+enum EarlyResetTiming {
+    case undated
+    case scheduled(Date)
+}
+
 struct UsagePresentation {
+    static let clockHorizon: TimeInterval = 24 * 3600
+    private static let hourglass = NSImage(systemSymbolName: "hourglass", accessibilityDescription: "Early reset")?
+        .withSymbolConfiguration(.init(pointSize: 13, weight: .medium).applying(.init(paletteColors: [.systemOrange])))
+
     static func menuBarTitle(
-        windows: [RateLimitWindow], context: SessionContext?, earlyReset: Bool, stale: Bool = false
+        windows: [RateLimitWindow], context: SessionContext?, stale: Bool = false,
+        earlyReset: EarlyResetTiming? = nil, now: Date = Date(), timeZone: TimeZone = .current
     ) -> NSAttributedString {
         let title = NSMutableAttributedString()
         let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .medium)
@@ -13,7 +23,6 @@ struct UsagePresentation {
             ]))
         }
 
-        if earlyReset { append("⚠", color: .systemOrange) }
         if let context, context.reachedWarningThreshold(), let percent = context.percent {
             append("\(Int(min(percent, 100).rounded()))%",
                    color: contextColor(percent))
@@ -21,6 +30,23 @@ struct UsagePresentation {
         for window in windows {
             let remaining = remainingPercent(for: window.usedPercent)
             append("\(Int(remaining.rounded()))%", color: quotaColor(remaining, stale: stale))
+        }
+        if case .scheduled(let date) = earlyReset, date <= now { return title }
+        if let earlyReset, let image = hourglass {
+            let attachment = NSTextAttachment()
+            attachment.image = image
+            attachment.bounds = NSRect(x: 0, y: (font.capHeight - image.size.height) / 2,
+                                       width: image.size.width, height: image.size.height)
+            title.append(NSAttributedString(string: " ", attributes: [.font: font]))
+            title.append(NSAttributedString(attachment: attachment))
+            if case .scheduled(let date) = earlyReset, date.timeIntervalSince(now) <= clockHorizon {
+                let formatter = DateFormatter()
+                formatter.locale = Locale(identifier: "en_US_POSIX")
+                formatter.timeZone = timeZone
+                formatter.dateFormat = "HH:mm"
+                title.append(NSAttributedString(string: formatter.string(from: date),
+                                                attributes: [.font: font, .foregroundColor: NSColor.labelColor]))
+            }
         }
         return title
     }

@@ -127,23 +127,36 @@ enum SelfCheck {
 
         let short = RateLimitWindow(usedPercent: 90.5, windowDurationMins: 300, resetsAt: nil)
         try require(UsagePresentation.resetDetails(for: short).isEmpty, "Unexpected reset with missing date")
-        func title(_ tokens: Int?, windows: [RateLimitWindow], early: Bool = false) -> NSAttributedString {
+        func title(_ tokens: Int?, windows: [RateLimitWindow]) -> NSAttributedString {
             let context = tokens.map { SessionContext(promptTokens: $0, contextWindow: 1000) }
-            return UsagePresentation.menuBarTitle(windows: windows, context: context, earlyReset: early)
+            return UsagePresentation.menuBarTitle(windows: windows, context: context)
         }
         func color(_ text: NSAttributedString, _ offset: Int) -> NSColor? {
             text.attribute(.foregroundColor, at: offset, effectiveRange: nil) as? NSColor
         }
         try require(title(nil, windows: [window]).string == "68%", "Expected only weekly remaining quota")
         try require(title(749, windows: [window]).string == "68%", "Context appeared below 75%")
-        let stale = UsagePresentation.menuBarTitle(windows: [window], context: nil, earlyReset: false, stale: true)
+        let stale = UsagePresentation.menuBarTitle(windows: [window], context: nil, stale: true)
         try require(stale.string == "68%" && color(stale, 0) == .systemGray, "Stale quota should keep the value in gray")
+        let midnight = Date(timeIntervalSince1970: 16 * 3600 + 5 * 60)
+        func alertTitle(_ secondsLeft: Double) -> String {
+            UsagePresentation.menuBarTitle(
+                windows: [window], context: nil, earlyReset: .scheduled(midnight),
+                now: midnight.addingTimeInterval(-secondsLeft), timeZone: TimeZone(secondsFromGMT: 8 * 3600)!
+            ).string
+        }
+        try require(alertTitle(86401) == "68% \u{fffc}", "Distant reset should show only the hourglass")
+        try require(alertTitle(86400) == "68% \u{fffc}00:05", "24-hour boundary should show local time")
+        try require(alertTitle(600) == alertTitle(60), "Clock must stay fixed across midnight")
+        try require(alertTitle(0) == "68%" && alertTitle(-1) == "68%", "Expired reset should disappear")
+        let undated = UsagePresentation.menuBarTitle(windows: [window], context: nil, earlyReset: .undated)
+        try require(undated.string == "68% \u{fffc}", "Undated announcement should show only the hourglass")
         let warning = title(750, windows: [window])
         try require(warning.string == "75% 68%", "Expected context before quota")
         try require(color(warning, 0) == .systemOrange && color(warning, 4) == .systemGreen, "Wrong warning or quota color")
-        let critical = title(850, windows: [short, window], early: true)
-        try require(critical.string == "⚠ 85% 10% 68%", "Incorrect early reset or window order")
-        try require(color(critical, 2) == .systemRed && color(critical, 6) == .systemRed && color(critical, 10) == .systemGreen, "Incorrect critical or window colors")
+        let critical = title(850, windows: [short, window])
+        try require(critical.string == "85% 10% 68%", "Incorrect window order")
+        try require(color(critical, 0) == .systemRed && color(critical, 4) == .systemRed && color(critical, 8) == .systemGreen, "Incorrect critical or window colors")
         try require(title(1001, windows: [window]).string == "100% 68%", "Context overflow")
         try require(title(200, windows: [short, window]).string == "10% 68%", "Context stayed visible after compaction")
     }
@@ -167,15 +180,51 @@ enum SelfCheck {
             "Release post was flagged as a reset"
         )
 
-        // Date extraction from announcement text.
-        let parsed = ResetAnnouncementMonitor.dates(in: "usage resets at Aug 11 2026 5pm")
-        try require(!parsed.isEmpty, "No date parsed from announcement text")
-        if let first = parsed.first {
-            let components = Calendar.current.dateComponents([.year, .month, .day], from: first)
-            try require(
-                components.year == 2026 && components.month == 8 && components.day == 11,
-                "Parsed date components are incorrect: \(first)"
+        let posted = try requireDate("2026-08-29T20:43:53Z")
+        for (text, iso) in [
+            ("Reset lands at 6pm PST", "2026-08-30T02:00:00Z"),
+            ("Landing 2:30pm PST", "2026-08-29T22:30:00Z"),
+            ("Reset lands around 6 p.m. PT today", "2026-08-30T01:00:00Z"),
+            ("Reset before 23:15 UTC", "2026-08-29T23:15:00Z"),
+            ("Reset at Aug 31 2026 5pm PDT", "2026-09-01T00:00:00Z"),
+            ("Reset lands in the next hour.", "2026-08-29T21:43:53Z"),
+            ("Reset within the next two hours", "2026-08-29T22:43:53Z"),
+            ("Reset in 15 minutes", "2026-08-29T20:58:53Z")
+        ] {
+            let expected = try requireDate(iso)
+            let parsed = ResetAnnouncementMonitor.parseEffectiveResetDate(from: text, publishedAt: posted, now: posted)
+            try require(parsed == expected, "Incorrect deadline for \(text): \(String(describing: parsed))")
+            try require(ResetAnnouncementMonitor.parseEffectiveResetDate(
+                from: text, publishedAt: posted, now: expected
+            ) == nil, "Expired deadline rolled forward")
+        }
+        for text in ["Reset tomorrow by EOD", "Reset at 12pm PST", "Reset landed yesterday at 6pm PST",
+                     "Reset complete. Outage from 2am to 4am PST", "Reset in the next hour or so",
+                     "Reset at 3pm PT or 4pm PT", "Reset in a few hours", "Reset in minutes", "Reset Friday at 6pm PT", "Reset at 4pm"] {
+            try require(ResetAnnouncementMonitor.parseEffectiveResetDate(
+                from: text, publishedAt: posted, now: posted
+            ) == nil, "Uncertain deadline: \(text)")
+        }
+
+        // Saturday evening in California is already Sunday in Beijing.
+        let published = try requireDate("2026-12-27T01:21:52Z")
+        let deadline = try requireDate("2026-12-28T00:00:00Z")
+        let message = "Reset completed. Tomorrow there is another one. Lands by 4pm PST."
+        for offset in [-3600.0, -1, 0, 3600] {
+            let result = ResetAnnouncementMonitor.parseEffectiveResetDate(
+                from: message, publishedAt: published, now: deadline.addingTimeInterval(offset)
             )
+            try require(result == (offset < 0 ? deadline : nil), "Relative deadline drifted with polling time")
+        }
+        let summer = try requireDate("2026-07-02T18:00:00Z")
+        let noon = try requireDate("2026-07-02T19:15:00Z")
+        try require(ResetAnnouncementMonitor.parseEffectiveResetDate(
+            from: "Reset by 12:15pm PDT today", publishedAt: summer, now: summer
+        ) == noon, "Incorrect PDT noon")
+        for ambiguous in ["Tomorrow there is another reset", "Reset tomorrow at 4pm", "Reset today or tomorrow by 4pm PST"] {
+            try require(ResetAnnouncementMonitor.parseEffectiveResetDate(
+                from: ambiguous, publishedAt: published, now: published
+            ) == nil, "Ambiguous relative deadline should be hidden")
         }
 
         // Early-reset level assessment.
@@ -199,6 +248,60 @@ enum SelfCheck {
             ) == .early,
             "Early reset was not flagged"
         )
+
+        func flagsEarly(_ candidate: AnnouncementPost, duration: Int? = 10080) -> Bool {
+            ResetAnnouncementMonitor.assessLevel(posts: [candidate], theoreticalResetAt: theoretical,
+                                                 windowDurationMins: duration, now: now) == .early
+        }
+        var uncertain = post
+        uncertain.effectiveResetAt = nil
+        try require(!flagsEarly(uncertain), "Publication time cannot establish a reset")
+        let eodPosted = try requireDate("2026-12-02T04:44:12Z")
+        let eodExpiry = try requireDate("2026-12-03T08:00:00Z")
+        func undatedAlert(_ text: String, at time: Date = eodPosted) -> Bool {
+            var candidate = post
+            candidate.text = text
+            candidate.publishedAt = eodPosted
+            candidate.effectiveResetAt = nil
+            return ResetAnnouncementMonitor.assessLevel(
+                posts: [candidate], theoreticalResetAt: eodPosted.addingTimeInterval(5 * 86400),
+                windowDurationMins: 10080, now: time
+            ) == .early
+        }
+        let eod = "All done. Tomorrow, we reset again. By EOD, no specific time."
+        try require(undatedAlert(eod, at: eodExpiry.addingTimeInterval(-1)), "Confirmed next-day announcement lost")
+        try require(!undatedAlert(eod, at: eodExpiry), "Expired EOD announcement resurfaced")
+        for text in ["Reset tomorrow by EOD", "We’ll reset usage limits for all paid users", "Global reset coming soon",
+                     "Reset landing in the next hour or so"] {
+            try require(undatedAlert(text), "Missing confirmed undated reset: \(text)")
+        }
+        for text in ["Might reset tomorrow", "Will we reset tomorrow?", "No reset tomorrow", "Reset complete",
+                     "We have reset limits. Tomorrow we ship fixes.", "Banked reset tomorrow",
+                     "Reset tomorrow by 4pm PST", "Reset landing in the next hour", "I hope we will reset tomorrow", "Reset failed"] {
+            try require(!undatedAlert(text), "False undated alert: \(text)")
+        }
+        uncertain.effectiveResetAt = now
+        try require(!flagsEarly(uncertain), "Elapsed reset should disappear")
+        uncertain.effectiveResetAt = theoretical.addingTimeInterval(-3600)
+        try require(!flagsEarly(uncertain), "One hour early is below the alert threshold")
+        try require(!flagsEarly(post, duration: nil) && !flagsEarly(post, duration: 300), "Unknown or unrelated window")
+        uncertain = post
+        uncertain.signalStrength = 10
+        try require(!flagsEarly(uncertain), "Weak signal should not alert")
+
+        func reading(_ used: Double, reset: Date, minutes: Int = 10080) -> UsageSnapshot {
+            let window = RateLimitWindow(usedPercent: used, windowDurationMins: minutes, resetsAt: reset.timeIntervalSince1970)
+            let bucket = RateLimitBucket(limitId: "codex", limitName: nil, planType: "test",
+                                         primary: window, secondary: nil, rateLimitReachedType: nil)
+            return UsageSnapshot(bucket: bucket, availableResetCredits: nil, fetchedAt: now)
+        }
+        let previous = reading(26, reset: theoretical)
+        let renewed = now.addingTimeInterval(7 * 86400)
+        try require(reading(0, reset: theoretical).observedReset(since: previous), "Full recovery missed")
+        try require(reading(2, reset: renewed).observedReset(since: previous), "Renewed window missed")
+        try require(!reading(25, reset: theoretical).observedReset(since: previous), "Small correction hid alert")
+        try require(!reading(0, reset: renewed, minutes: 300).observedReset(since: previous), "Mixed windows")
+        try require(!reading(0, reset: theoretical).observedReset(since: nil), "First reading is not a reset")
 
         let onSchedule = AnnouncementPost(
             source: "test",

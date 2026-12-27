@@ -44,6 +44,18 @@ struct UsageSnapshot: Equatable, Sendable {
     let availableResetCredits: Int?
     let fetchedAt: Date
 
+    func observedReset(since previous: UsageSnapshot?) -> Bool {
+        guard let previous, bucket.planType == previous.bucket.planType,
+              bucket.limitId == previous.bucket.limitId,
+              let old = previous.primaryWindow, let current = primaryWindow,
+              let minutes = current.windowDurationMins, minutes == old.windowDurationMins,
+              let oldEnd = old.resetDate, let newEnd = current.resetDate,
+              oldEnd > fetchedAt, newEnd >= oldEnd,
+              current.usedPercent < old.usedPercent else { return false }
+        // A request may have consumed some of the new allowance before polling.
+        return current.usedPercent == 0 || newEnd.timeIntervalSince(oldEnd) > 60
+    }
+
     var primaryWindow: RateLimitWindow? {
         bucket.primary ?? bucket.secondary
     }

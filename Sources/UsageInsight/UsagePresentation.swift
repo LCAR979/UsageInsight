@@ -51,6 +51,17 @@ struct UsagePresentation {
         return title
     }
 
+    static func agentMenuTitle(_ agents: [ChatAgent]) -> String? {
+        guard agents.contains(where: { agent in
+            switch agent.state {
+            case .working, .quiet, .unknown: return true
+            case .done, .stopped, .failed: return false
+            }
+        }) else { return nil }
+        let count = agents.filter { $0.state == .working }.count
+        return "Agents (\(count)/\(agents.count) working)"
+    }
+
     static func agentMenuName(_ name: String, font: NSFont) -> String {
         let line = name.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         let attributes: [NSAttributedString.Key: Any] = [.font: font]

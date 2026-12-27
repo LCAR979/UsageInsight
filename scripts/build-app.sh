@@ -25,5 +25,13 @@ cp "$binary_dir/UsageInsight" "$contents_dir/MacOS/UsageInsight"
 cp "$repo_dir/Resources/Info.plist" "$contents_dir/Info.plist"
 chmod +x "$contents_dir/MacOS/UsageInsight"
 
+# Drop linker debug maps before signing the distributed executable.
+executable="$contents_dir/MacOS/UsageInsight"
+xcrun strip -S "$executable"
+if LC_ALL=C grep -aFq -e '/Users/' -e "$repo_dir/" -e "$HOME/" "$executable"; then
+    echo "Build contains a local path" >&2
+    exit 1
+fi
+
 codesign --force --deep --sign - "$app_dir"
 echo "Built $app_dir"

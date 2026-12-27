@@ -2,6 +2,16 @@
 
 An unofficial native macOS menu-bar utility that shows your remaining Codex allowance. UsageInsight is independent and is not affiliated with or endorsed by OpenAI.
 
+[Download for Apple silicon](https://github.com/LCAR979/UsageInsight/releases/latest) · [Product website](https://lcar979.github.io/)
+
+macOS 13+. This build uses an ad hoc signature and has no Apple notarization. macOS may block it. Build from source if preferred.
+
+## License
+
+[MIT License](LICENSE) © 2026 LCAR979.
+
+## Reading the menu bar
+
 | Menu bar | Meaning |
 | --- | --- |
 | `84%` | One quota window with 84% remaining |
@@ -20,7 +30,7 @@ The selected local chat is checked every 0.5 seconds, independently of account r
 
 ### Agents
 
-Right-click and open **Agents** to see the selected chat’s subagents and their descendants. The menu appears when agents exist. Select an agent to open its Codex thread. Hover for its last file update. Reopen the menu for a fresh snapshot.
+Right-click and open **Agents** to see the selected chat’s subagents and their descendants. The menu stays visible while any agent is working, quiet, or unknown. It disappears the next time you open the menu after all agents finish, stop, or fail. Select an agent to open its Codex thread. Hover for its last file update. Reopen the menu for a fresh snapshot.
 
 Working means recent activity without a later recorded terminal event. After two minutes of silence, the menu shows No recent activity. A quiet agent may still be waiting for a tool or user input. Done, Stopped and Failed reflect recorded events. Unknown means insufficient evidence. This is read-only monitoring.
 

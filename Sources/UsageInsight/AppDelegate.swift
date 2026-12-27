@@ -229,9 +229,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ))
         let cache = cacheHitRate?.percent.map(UsagePresentation.cacheRatePercentage) ?? "—"
         menu.addItem(summaryItem("Cache hit today", cache))
-        if let agents = selectedChat?.agents, !agents.isEmpty {
-            let count = agents.filter { $0.state == .working }.count
-            let item = NSMenuItem(title: "Agents (\(count)/\(agents.count) working)", action: nil, keyEquivalent: "")
+        if let agents = selectedChat?.agents, let title = UsagePresentation.agentMenuTitle(agents) {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
             let list = NSMenu()
             for agent in agents {
                 let name = UsagePresentation.agentMenuName(agent.name, font: list.font)
@@ -262,6 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         menu.addItem(monitor)
         menu.addItem(.separator())
+        menu.addItem(actionItem("About UsageInsight", action: #selector(showAbout)))
         menu.addItem(actionItem("Quit", action: #selector(quitApplication)))
         return menu
     }
@@ -449,7 +449,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func showAbout() { showProductInfo() }
+
     @objc private func quitApplication() {
         NSApplication.shared.terminate(nil)
+    }
+}
+
+@MainActor
+func showProductInfo() {
+    let dialog = NSAlert()
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+    dialog.messageText = "UsageInsight " + version
+    dialog.informativeText = "LCAR979\nhttps://lcar979.github.io/\n\nMIT License"
+    dialog.addButton(withTitle: "Close")
+    dialog.addButton(withTitle: "Product website")
+    NSApp.activate(ignoringOtherApps: true)
+    if dialog.runModal() == .alertSecondButtonReturn,
+       let url = URL(string: "https://lcar979.github.io/") {
+        NSWorkspace.shared.open(url)
     }
 }

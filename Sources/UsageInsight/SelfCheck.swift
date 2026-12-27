@@ -31,6 +31,18 @@ enum SelfCheck {
         try require(ChatAgent.activity(events("item_completed", "turn_aborted")) == .stopped, "Abort ignored")
         try require(ChatAgent.activity(Data()) == .unknown, "No evidence of agent activity")
 
+        func menu(_ states: [ChatAgent.State]) -> String? {
+            UsagePresentation.agentMenuTitle(states.map {
+                ChatAgent(id: UUID().uuidString, name: "Test", state: $0, updated: nil)
+            })
+        }
+        try require(menu([]) == nil, "Empty agent menu")
+        try require(menu([.done]) == nil, "Completed agent left the menu visible")
+        try require(menu([.stopped, .failed, .done]) == nil, "All agents finished")
+        try require(menu([.done, .working]) == "Agents (1/2 working)", "Missing active agent or incorrect count")
+        try require(menu([.done, .quiet]) != nil, "Quiet agent hidden")
+        try require(menu([.unknown]) != nil, "Unknown agent hidden")
+
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: home) }

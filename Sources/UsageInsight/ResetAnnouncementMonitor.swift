@@ -6,6 +6,11 @@ import Foundation
 struct AnnouncementPost: Codable, Equatable, Sendable {
     var source: String
     var authorName: String
+
+    var displayAuthor: String {
+        ResetAnnouncementMonitor.tiboMirrors.contains(handle.lowercased()) ? "Tibo" : authorName
+    }
+
     var handle: String
     var text: String
     var url: String
@@ -14,6 +19,23 @@ struct AnnouncementPost: Codable, Equatable, Sendable {
     var signalStrength: Int
     /// Best-effort time the announced reset took place / is expected to take place.
     var effectiveResetAt: Date?
+
+    static let announcementCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+        return calendar
+    }()
+
+    var resetDay: DateInterval? {
+        let lower = text.lowercased()
+        let tomorrow = lower.contains(#/\btomorrow\b/#)
+        let today = lower.contains(#/\b(today|tonight)\b/#)
+        guard !(tomorrow && today),
+              tomorrow || today || lower.contains(#/\b(eod|end of day)\b/#) else { return nil }
+        let calendar = Self.announcementCalendar
+        guard let date = calendar.date(byAdding: .day, value: tomorrow ? 1 : 0, to: publishedAt) else { return nil }
+        return calendar.dateInterval(of: .day, for: date)
+    }
 }
 
 /// The merged result of one monitoring pass over all public sources.
@@ -53,11 +75,12 @@ enum ResetAlertLevel: String, Codable, Equatable {
 ///
 /// Every source is best-effort: a failing source never breaks usage display.
 struct ResetAnnouncementMonitor {
-    static let defaultAccounts = [
+    static let tiboMirrors = [
         "thsottiaux-mirr.selfhosted.social",
         "thsottiaux-bot.eurosky.social"
     ]
 
+    static let defaultAccounts = tiboMirrors
     static let resetThreshold = 60
 
     let accounts: [String]
@@ -180,6 +203,7 @@ struct ResetAnnouncementMonitor {
         }
 
         guard let announced = newest.effectiveResetAt else {
+            if let day = newest.resetDay, day.start >= theoretical { return .info }
             guard theoretical > now, newest.publishedAt >= theoretical.addingTimeInterval(-Double(minutes) * 60),
                   let expiry = undatedExpiry(for: newest), now < expiry else { return .info }
             return .early
@@ -201,14 +225,7 @@ struct ResetAnnouncementMonitor {
               text.contains(#/\b(we('ll| will) (also )?(do a (full )?)?reset|tomorrow,? we reset|reset (is |will be )?(coming|landing|tomorrow|today|tonight|soon|by eod|scheduled|confirmed)|reset will (land|happen|roll out))\b/#)
         else { return nil }
 
-        let tomorrow = text.contains("tomorrow")
-        if tomorrow || text.contains(#/\b(eod|today|tonight|end of day)\b/#) {
-            var calendar = Calendar(identifier: .gregorian)
-            calendar.timeZone = TimeZone(identifier: "America/Los_Angeles")!
-            return calendar.date(byAdding: .day, value: tomorrow ? 2 : 1,
-                                 to: calendar.startOfDay(for: post.publishedAt))
-        }
-        return post.publishedAt.addingTimeInterval(24 * 3600)
+        return post.resetDay?.end ?? post.publishedAt.addingTimeInterval(24 * 3600)
     }
 
     // MARK: Text classification
@@ -375,13 +392,13 @@ struct ResetAnnouncementMonitor {
                 note += " · \(String(format: "%.0f", hours))h since last reset"
             }
             if let latest = Self.parseISO8601(info.latestResetAt) {
-                note += " (latest \(Self.shortDate(latest)))"
+                note += " (latest \(UsagePresentation.detailedReset(latest)))"
             }
             if info.resetAnnounced == true { note += " — reset announced" }
             notes.append(note)
         }
         if let fetched = Self.parseISO8601(forecast.fetchedAt) {
-            notes.append("WillTiboReset data: \(Self.shortDate(fetched))")
+            notes.append("WillTiboReset data: \(UsagePresentation.detailedReset(fetched))")
         }
         if let sourceErrors = forecast.sourceErrors?.messages, !sourceErrors.isEmpty {
             notes.append("WillTiboReset warnings: \(sourceErrors.prefix(3).joined(separator: "; "))")
@@ -397,7 +414,7 @@ struct ResetAnnouncementMonitor {
                 let p24 = window.within_24h.map { String(format: "%.0f%%", $0 * 100) } ?? "?"
                 var note = "WillTiboReset model: \(p24) reset within 24h"
                 if let expected = Self.parseISO8601(prediction.next_reset?.expected_time) {
-                    note += " · next ~\(Self.shortDate(expected))"
+                    note += " · next ~\(UsagePresentation.detailedReset(expected))"
                 }
                 if let status = prediction.next_reset?.status, !status.isEmpty {
                     note += " (\(status))"
@@ -485,7 +502,7 @@ struct ResetAnnouncementMonitor {
             notes.append("OpenAI status: \(active) active Codex incident(s)")
         }
         if let generated = Self.parseISO8601(snapshot.generatedAtUtc) {
-            notes.append("CodexResetMonitor data: \(Self.shortDate(generated))")
+            notes.append("CodexResetMonitor data: \(UsagePresentation.detailedReset(generated))")
         }
         return (posts, notes)
     }
@@ -497,12 +514,6 @@ struct ResetAnnouncementMonitor {
         return components.first
     }
 
-    static func shortDate(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        return formatter.string(from: date)
-    }
 }
 
 // MARK: - Decoding shims

@@ -3,6 +3,20 @@ import AppKit
 enum EarlyResetTiming {
     case undated
     case scheduled(Date)
+    case dayEnding(Date)
+
+    init(post: AnnouncementPost) {
+        if let date = post.effectiveResetAt { self = .scheduled(date) }
+        else if let day = post.resetDay { self = .dayEnding(day.end) }
+        else { self = .undated }
+    }
+
+    var boundary: Date? {
+        switch self {
+        case .scheduled(let date), .dayEnding(let date): return date
+        case .undated: return nil
+        }
+    }
 }
 
 struct UsagePresentation {
@@ -12,7 +26,7 @@ struct UsagePresentation {
 
     static func menuBarTitle(
         windows: [RateLimitWindow], context: SessionContext?, stale: Bool = false,
-        earlyReset: EarlyResetTiming? = nil, now: Date = Date(), timeZone: TimeZone = .current
+        earlyReset: EarlyResetTiming? = nil, now: Date = Date()
     ) -> NSAttributedString {
         let title = NSMutableAttributedString()
         let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .medium)
@@ -31,7 +45,7 @@ struct UsagePresentation {
             let remaining = remainingPercent(for: window.usedPercent)
             append("\(Int(remaining.rounded()))%", color: quotaColor(remaining, stale: stale))
         }
-        if case .scheduled(let date) = earlyReset, date <= now { return title }
+        if let date = earlyReset?.boundary, date <= now { return title }
         if let earlyReset, let image = hourglass {
             let attachment = NSTextAttachment()
             attachment.image = image
@@ -39,14 +53,21 @@ struct UsagePresentation {
                                        width: image.size.width, height: image.size.height)
             title.append(NSAttributedString(string: " ", attributes: [.font: font]))
             title.append(NSAttributedString(attachment: attachment))
-            if case .scheduled(let date) = earlyReset, date.timeIntervalSince(now) <= clockHorizon {
+            guard let date = earlyReset.boundary, date.timeIntervalSince(now) <= clockHorizon else { return title }
+            let label: String
+            switch earlyReset {
+            case .scheduled:
                 let formatter = DateFormatter()
                 formatter.locale = Locale(identifier: "en_US_POSIX")
-                formatter.timeZone = timeZone
+                formatter.timeZone = UsageTime.calendar.timeZone
                 formatter.dateFormat = "HH:mm"
-                title.append(NSAttributedString(string: formatter.string(from: date),
-                                                attributes: [.font: font, .foregroundColor: NSColor.labelColor]))
+                label = formatter.string(from: date)
+            case .dayEnding:
+                label = hourLimit(until: date, now: now)
+            case .undated:
+                return title
             }
+            title.append(NSAttributedString(string: label, attributes: [.font: font, .foregroundColor: NSColor.labelColor]))
         }
         return title
     }
@@ -92,8 +113,36 @@ struct UsagePresentation {
         }
     }
 
-    static func resetDetails(for window: RateLimitWindow, now: Date = Date()) -> [(String, String)] {
-        guard let reset = window.resetDate else { return [] }
+    private static func hourLimit(until end: Date, now: Date) -> String {
+        "≤\(Int(ceil(end.timeIntervalSince(now) / 3600)))h"
+    }
+
+    // A source calendar day can span two UTC+8 dates. Only show dates still possible.
+    static func dayDetails(_ day: DateInterval, now: Date) -> [(String, String)] {
+        let calendar = UsageTime.calendar
+        let start = max(now, day.start)
+        let last = day.end.addingTimeInterval(-1)
+        let formatter = DateIntervalFormatter()
+        formatter.timeZone = calendar.timeZone
+        formatter.dateTemplate = "MMM d"
+        let dates = formatter.string(from: start, to: last)
+        return [("Resets", dates), ("Time left", hourLimit(until: day.end, now: now))]
+    }
+
+    static func resetDetails(
+        for window: RateLimitWindow, in snapshot: UsageSnapshot, announcement: AnnouncementPost?, now: Date
+    ) -> [(String, String)] {
+        resetDetails(for: window, announcement: window == snapshot.announcementWindow ? announcement : nil, now: now)
+    }
+
+    static func resetDetails(
+        for window: RateLimitWindow, announcement: AnnouncementPost? = nil, now: Date = Date()
+    ) -> [(String, String)] {
+        if let announcement, announcement.effectiveResetAt == nil {
+            guard let day = announcement.resetDay else { return [("Resets", "Soon"), ("Time left", "—")] }
+            return dayDetails(day, now: now)
+        }
+        guard let reset = announcement?.effectiveResetAt ?? window.resetDate else { return [] }
         return [("Resets", absoluteReset(reset)), ("Time left", countdown(to: reset, now: now))]
     }
 
@@ -151,24 +200,22 @@ struct UsagePresentation {
 
     static func absoluteReset(
         _ date: Date,
-        locale: Locale = .current,
-        timeZone: TimeZone = .current
+        locale: Locale = .current
     ) -> String {
         let formatter = DateFormatter()
         formatter.locale = locale
-        formatter.timeZone = timeZone
+        formatter.timeZone = UsageTime.calendar.timeZone
         formatter.setLocalizedDateFormatFromTemplate("MMM d HH:mm")
         return formatter.string(from: date)
     }
 
     static func detailedReset(
         _ date: Date,
-        locale: Locale = .current,
-        timeZone: TimeZone = .current
+        locale: Locale = .current
     ) -> String {
         let formatter = DateFormatter()
         formatter.locale = locale
-        formatter.timeZone = timeZone
+        formatter.timeZone = UsageTime.calendar.timeZone
         formatter.dateStyle = .medium
         formatter.timeStyle = .short
         return formatter.string(from: date)

@@ -91,7 +91,7 @@ struct CodexAppServerClient {
                     "clientInfo": [
                         "name": "usage_insight",
                         "title": "UsageInsight",
-                        "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.1"
+                        "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.2"
                     ]
                 ]
             ],

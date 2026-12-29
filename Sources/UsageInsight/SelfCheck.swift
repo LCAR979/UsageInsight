@@ -154,11 +154,11 @@ enum SelfCheck {
         func alertTitle(_ secondsLeft: Double) -> String {
             UsagePresentation.menuBarTitle(
                 windows: [window], context: nil, earlyReset: .scheduled(midnight),
-                now: midnight.addingTimeInterval(-secondsLeft), timeZone: TimeZone(secondsFromGMT: 8 * 3600)!
+                now: midnight.addingTimeInterval(-secondsLeft)
             ).string
         }
         try require(alertTitle(86401) == "68% \u{fffc}", "Distant reset should show only the hourglass")
-        try require(alertTitle(86400) == "68% \u{fffc}00:05", "24-hour boundary should show local time")
+        try require(alertTitle(86400) == "68% \u{fffc}00:05", "24-hour boundary should show UTC+8")
         try require(alertTitle(600) == alertTitle(60), "Clock must stay fixed across midnight")
         try require(alertTitle(0) == "68%" && alertTitle(-1) == "68%", "Expired reset should disappear")
         let undated = UsagePresentation.menuBarTitle(windows: [window], context: nil, earlyReset: .undated)
@@ -265,6 +265,16 @@ enum SelfCheck {
             ResetAnnouncementMonitor.assessLevel(posts: [candidate], theoreticalResetAt: theoretical,
                                                  windowDurationMins: duration, now: now) == .early
         }
+        var mirror = post
+        mirror.source = "bluesky mirror"
+        mirror.authorName = "Tibo [UNOFFICIAL]"
+        for handle in ResetAnnouncementMonitor.tiboMirrors {
+            mirror.handle = handle
+            let cached = try JSONDecoder().decode(AnnouncementPost.self, from: JSONEncoder().encode(mirror))
+            try require(cached.displayAuthor == "Tibo" && cached == mirror, "Mirror attribution lost on cache read")
+        }
+        mirror.handle = "another.example"
+        try require(mirror.displayAuthor == mirror.authorName, "Unrelated author renamed")
         var uncertain = post
         uncertain.effectiveResetAt = nil
         try require(!flagsEarly(uncertain), "Publication time cannot establish a reset")
@@ -281,6 +291,54 @@ enum SelfCheck {
             ) == .early
         }
         let eod = "All done. Tomorrow, we reset again. By EOD, no specific time."
+        var notice = uncertain
+        notice.text = eod
+        notice.publishedAt = eodPosted
+        let weekly = RateLimitWindow(usedPercent: 35, windowDurationMins: 10080,
+                                     resetsAt: eodPosted.timeIntervalSince1970 + 5 * 86400)
+        let hourly = RateLimitWindow(usedPercent: 20, windowDurationMins: 300,
+                                     resetsAt: eodPosted.timeIntervalSince1970 + 7200)
+        let dual = UsageSnapshot(bucket: RateLimitBucket(limitId: "codex", limitName: nil, planType: "test",
+                                 primary: hourly, secondary: weekly, rateLimitReachedType: nil),
+                                 availableResetCredits: nil, fetchedAt: eodPosted)
+        let shortDetails = UsagePresentation.resetDetails(for: hourly, in: dual, announcement: notice, now: eodPosted)
+        try require(shortDetails.map { $0.1 } == UsagePresentation.resetDetails(for: hourly, now: eodPosted).map { $0.1 },
+                    "Weekly announcement replaced short window")
+        func readings(at time: Date) -> [String] {
+            UsagePresentation.resetDetails(for: weekly, in: dual, announcement: notice, now: time).map { $0.1 }
+        }
+        // Dec 2 PT spans Dec 2 16:00 through Dec 3 16:00 in UTC+8.
+        let first = readings(at: eodPosted)
+        let midnight = try requireDate("2026-12-02T16:00:00Z")
+        let second = readings(at: midnight)
+        try require(first.count == 2 && first[0].contains("2") && first[0].contains("3")
+                    && first[1] == "≤28h", "Missing UTC+8 date range")
+        try require(readings(at: midnight.addingTimeInterval(-1)) == [first[0], "≤17h"] && second[1] == "≤16h"
+                    && !second[0].contains("Dec 2") && [second[0], "≤1h"] == readings(at: eodExpiry.addingTimeInterval(-1)),
+                    "Local date range did not narrow at UTC+8 midnight")
+        let timing = EarlyResetTiming(post: notice)
+        func bar(_ seconds: Double) -> String {
+            UsagePresentation.menuBarTitle(windows: [weekly], context: nil, earlyReset: timing,
+                                           now: eodExpiry.addingTimeInterval(-seconds)).string
+        }
+        try require(bar(86401).hasSuffix("\u{fffc}") && bar(86400).hasSuffix("≤24h")
+                    && bar(21 * 3600 + 1).hasSuffix("≤22h") && bar(21 * 3600).hasSuffix("≤21h")
+                    && bar(1).hasSuffix("≤1h") && bar(0) == "65%", "Date-only menu clock boundary")
+        for hour in 0..<28 {
+            let values = readings(at: eodPosted.addingTimeInterval(Double(hour) * 3600))
+            let left = eodExpiry.timeIntervalSince(eodPosted) - Double(hour) * 3600
+            if left <= 86400 {
+                try require(bar(left).hasSuffix(values[1]), "Menu and details disagree")
+            }
+            try require(values.count == 2 && values[1].count <= 5, "Date-only countdown exceeds menu budget")
+        }
+        let exact = UsagePresentation.absoluteReset(midnight, locale: Locale(identifier: "en_GB"))
+        try require(exact.contains("00:00") && exact.contains("3"), "Wrong UTC+8 reset clock")
+        notice.text = "Global reset coming soon"
+        try require(readings(at: eodPosted) == ["Soon", "—"], "Undated reset showed weekly schedule")
+        notice.effectiveResetAt = eodPosted.addingTimeInterval(3900)
+        try require(readings(at: eodPosted) == [UsagePresentation.absoluteReset(eodPosted.addingTimeInterval(3900)), "1h 5m"],
+                    "Timed reset did not replace both readings")
         try require(undatedAlert(eod, at: eodExpiry.addingTimeInterval(-1)), "Confirmed next-day announcement lost")
         try require(!undatedAlert(eod, at: eodExpiry), "Expired EOD announcement resurfaced")
         for text in ["Reset tomorrow by EOD", "We’ll reset usage limits for all paid users", "Global reset coming soon",
@@ -469,6 +527,9 @@ enum SelfCheck {
         try require(read(end) == rate, "Deleted file retained totals")
         try require(read(end.addingTimeInterval(7200)).promptTokens == 3100, "Future record never became visible")
         try require(read(end) == rate, "Earlier window retained future records")
+
+        let afterMidnight = try requireDate("2026-03-05T16:01:00Z")
+        try require(reader.today(now: afterMidnight).percent == nil, "Cache did not roll over at UTC+8 midnight")
 
         // Same-day rollouts that recorded nothing must not report a rate.
         let emptyStart = try requireDate("2026-03-06T00:00:00Z")

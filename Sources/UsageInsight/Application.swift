@@ -75,7 +75,7 @@ enum UsageInsightApplication {
             for post in result.posts {
                 let snippet = post.text.replacingOccurrences(of: "\n", with: " ")
                 let trimmed = snippet.count > 140 ? String(snippet.prefix(137)) + "…" : snippet
-                print("  - [\(post.source)] \(post.authorName) (@\(post.handle)) · \(UsagePresentation.detailedReset(post.publishedAt)) · signal \(post.signalStrength)")
+                print("  - [\(post.source)] \(post.displayAuthor) (@\(post.handle)) · \(UsagePresentation.detailedReset(post.publishedAt)) · signal \(post.signalStrength)")
                 print("      \(trimmed)")
                 print("      \(post.url)")
             }

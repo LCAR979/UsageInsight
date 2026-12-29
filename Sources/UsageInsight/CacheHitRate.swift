@@ -54,11 +54,9 @@ final class CacheHitRateReader {
             .appendingPathComponent(".codex", isDirectory: true)
     }
 
-    /// Cache reads over prompt tokens for the local calendar day containing `now`.
-    func today(now: Date = Date(), timeZone: TimeZone = .current) -> CacheHitRate {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = timeZone
-        return rate(from: calendar.startOfDay(for: now), to: now, timeZone: timeZone)
+    /// Cache reads over prompt tokens for the UTC+8 day containing `now`.
+    func today(now: Date = Date()) -> CacheHitRate {
+        return rate(from: UsageTime.calendar.startOfDay(for: now), to: now)
     }
 
     /// Cache reads over prompt tokens for an arbitrary window. Exposed for tests.

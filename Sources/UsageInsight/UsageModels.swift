@@ -1,5 +1,13 @@
 import Foundation
 
+enum UsageTime {
+    static let calendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        return calendar
+    }()
+}
+
 struct RateLimitWindow: Decodable, Equatable, Sendable {
     let usedPercent: Double
     let windowDurationMins: Int?
@@ -47,7 +55,7 @@ struct UsageSnapshot: Equatable, Sendable {
     func observedReset(since previous: UsageSnapshot?) -> Bool {
         guard let previous, bucket.planType == previous.bucket.planType,
               bucket.limitId == previous.bucket.limitId,
-              let old = previous.primaryWindow, let current = primaryWindow,
+              let old = previous.announcementWindow, let current = announcementWindow,
               let minutes = current.windowDurationMins, minutes == old.windowDurationMins,
               let oldEnd = old.resetDate, let newEnd = current.resetDate,
               oldEnd > fetchedAt, newEnd >= oldEnd,
@@ -56,8 +64,8 @@ struct UsageSnapshot: Equatable, Sendable {
         return current.usedPercent == 0 || newEnd.timeIntervalSince(oldEnd) > 60
     }
 
-    var primaryWindow: RateLimitWindow? {
-        bucket.primary ?? bucket.secondary
+    var announcementWindow: RateLimitWindow? {
+        allWindows.first { $0.windowDurationMins == 10_080 } ?? allWindows.first
     }
 
     var allWindows: [RateLimitWindow] {

@@ -153,8 +153,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let now = Date()
         let post = earlyResetPost
-        let earlyReset = post.map { $0.effectiveResetAt.map(EarlyResetTiming.scheduled) ?? .undated }
-        scheduleResetBoundary(post?.effectiveResetAt, now: now)
+        let earlyReset = post.map(EarlyResetTiming.init(post:))
+        scheduleResetBoundary(earlyReset?.boundary, now: now)
         guard let snapshot else {
             button.title = latestError == nil ? "…" : "!"
             button.toolTip = latestError?.localizedDescription ?? "ChatGPT usage is unavailable."
@@ -175,7 +175,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var details = windows.map { window in
             let label = UsagePresentation.windowLabel(minutes: window.windowDurationMins)
             let left = UsagePresentation.remainingPercentage(for: window.usedPercent)
-            let reset = UsagePresentation.resetDetails(for: window).map { $0.1 }
+            let reset = UsagePresentation.resetDetails(
+                for: window, in: snapshot, announcement: post, now: now
+            ).map { $0.1 }
             return (["\(label)   \(left) left"] + reset).joined(separator: "   ")
         }
         if let percent = cacheHitRate?.percent {
@@ -186,22 +188,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let count = snapshot.availableResetCredits, count > 0 { account.append("Reset credits: \(count)") }
         details.append(account.joined(separator: " · "))
         if let latestError { details.append(latestError.localizedDescription) }
-        if let date = post?.effectiveResetAt { details.append("Early reset   \(UsagePresentation.absoluteReset(date))") }
         button.toolTip = details.joined(separator: "\n")
     }
 
     @objc private func showContextMenu(_ button: NSStatusBarButton) {
         let menu = buildContextMenu()
-        menu.popUp(
-            positioning: nil,
-            at: NSPoint(x: 0, y: button.bounds.minY - 4),
-            in: button
-        )
+        guard let frame = statusFrame(button, size: menu.size) else { return }
+        // NSMenu positions its content. The macOS 26 material extends 5 pt above it.
+        let inset: CGFloat
+        if #available(macOS 26, *) { inset = 5 } else { inset = 0 }
+        let x = NSApp.userInterfaceLayoutDirection == .rightToLeft ? frame.maxX : frame.minX
+        menu.popUp(positioning: nil, at: NSPoint(x: x, y: frame.maxY - inset), in: nil)
     }
 
     private func buildContextMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
+        let now = Date()
+        let post = earlyResetPost
         if let snapshot {
             for window in snapshot.allWindows {
                 let label = window.windowDurationMins == 10_080
@@ -210,7 +214,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let remaining = UsagePresentation.remainingPercent(for: window.usedPercent)
                 menu.addItem(summaryItem(
                     label, "\(left) left", color: UsagePresentation.quotaColor(remaining, stale: latestError != nil),
-                    details: UsagePresentation.resetDetails(for: window)
+                    details: UsagePresentation.resetDetails(
+                        for: window, in: snapshot, announcement: post, now: now
+                    )
                 ))
             }
         } else {
@@ -244,7 +250,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(item)
         }
         menu.addItem(.separator())
-        if let post = earlyResetPost {
+        if let post {
             let notice = actionItem("Early reset…", action: #selector(showAnnouncementDetails))
             notice.offStateImage = Self.envelope
             notice.representedObject = post
@@ -261,7 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         menu.addItem(monitor)
         menu.addItem(.separator())
-        menu.addItem(actionItem("About UsageInsight", action: #selector(showAbout)))
+        menu.addItem(actionItem("About", action: #selector(showAbout)))
         menu.addItem(actionItem("Quit", action: #selector(quitApplication)))
         return menu
     }
@@ -328,6 +334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func timeOnly(_ date: Date) -> String {
         let formatter = DateFormatter()
+        formatter.timeZone = UsageTime.calendar.timeZone
         formatter.timeStyle = .short
         formatter.dateStyle = .none
         return formatter.string(from: date)
@@ -388,7 +395,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var pendingResetPost: AnnouncementPost? {
         guard monitorEnabled, let announcement,
-              let window = snapshot?.primaryWindow,
+              let window = snapshot?.announcementWindow,
               ResetAnnouncementMonitor.assessLevel(
                 posts: announcement.posts, theoreticalResetAt: window.resetDate,
                 windowDurationMins: window.windowDurationMins
@@ -433,13 +440,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let date = post.effectiveResetAt {
             lines.append("Announced reset: \(UsagePresentation.absoluteReset(date))")
             lines.append("Time left: \(UsagePresentation.countdown(to: date))")
-            if let scheduled = snapshot?.primaryWindow?.resetDate {
+            if let scheduled = snapshot?.announcementWindow?.resetDate {
                 lines.append("Scheduled reset: \(UsagePresentation.absoluteReset(scheduled))")
             }
         } else {
-            lines.append(post.text)
+            if let day = post.resetDay, day.end > Date() {
+                let details = UsagePresentation.dayDetails(day, now: Date())
+                lines.append(contentsOf: details.map { "\($0.0): \($0.1)" })
+            } else {
+                lines.append(post.text)
+            }
         }
-        lines.append("Source: \(post.authorName)")
+        lines.append("Author: \(post.displayAuthor)")
         alert.informativeText = lines.joined(separator: "\n")
         alert.addButton(withTitle: "OK")
         alert.addButton(withTitle: "View post")
@@ -449,24 +461,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func showAbout() { showProductInfo() }
+    private lazy var aboutWindow = AboutWindow()
+
+    @objc private func showAbout() {
+        NSApp.activate(ignoringOtherApps: true)
+        aboutWindow.makeKeyAndOrderFront(nil)
+    }
 
     @objc private func quitApplication() {
         NSApplication.shared.terminate(nil)
-    }
-}
-
-@MainActor
-func showProductInfo() {
-    let dialog = NSAlert()
-    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
-    dialog.messageText = "UsageInsight " + version
-    dialog.informativeText = "LCAR979\nhttps://lcar979.github.io/\n\nMIT License"
-    dialog.addButton(withTitle: "Close")
-    dialog.addButton(withTitle: "Product website")
-    NSApp.activate(ignoringOtherApps: true)
-    if dialog.runModal() == .alertSecondButtonReturn,
-       let url = URL(string: "https://lcar979.github.io/") {
-        NSWorkspace.shared.open(url)
     }
 }

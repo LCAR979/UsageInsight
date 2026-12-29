@@ -23,6 +23,7 @@ rm -rf "$app_dir"
 mkdir -p "$contents_dir/MacOS" "$contents_dir/Resources"
 cp "$binary_dir/UsageInsight" "$contents_dir/MacOS/UsageInsight"
 cp "$repo_dir/Resources/Info.plist" "$contents_dir/Info.plist"
+cp "$repo_dir/Resources/UsageInsight.icns" "$contents_dir/Resources/"
 chmod +x "$contents_dir/MacOS/UsageInsight"
 
 # Drop linker debug maps before signing the distributed executable.
